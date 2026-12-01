@@ -139,6 +139,7 @@
 import { JSDOM } from 'jsdom';
 import jsQR from 'jsqr';
 import { IDBFactory } from 'fake-indexeddb';
+import { createHash } from 'crypto';
 import { dirname, join } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 
@@ -8212,6 +8213,249 @@ console.log('--- scenario 63: desktop mic stays warm; a mic start that hangs or 
     domP.window.close();
   }
   micTrack.readyState = 'live'; micTrack.muted = false; micRms = 0.05;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 64. [DATA] Every take is SAVED to R2 for analysis: the audio exactly as
+//     uploaded + a JSON with the service's RAW answer and the settings that
+//     produced it, keyed by the audio's SHA-256 (a re-upload of the same
+//     recording replaces its pair). Saving starts after the answer
+//     (waitUntil) and can never slow, change or fail a take. Only with the
+//     access code, never a BYO key, never when the device's switch is off.
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('--- scenario 64: saved takes (R2) ---');
+{
+  const realFetch = globalThis.fetch;
+  const EL_URL = 'https://api.elevenlabs.io/v1/speech-to-text';
+  const SX = 'https://api.soniox.com/v1';
+  const sha64 = (u8) => createHash('sha256').update(u8).digest('hex');
+  const mkBucket = () => {
+    const objs = new Map();
+    const b = {
+      objs, gate: null, failPut: false, puts: 0,
+      async put(k, v, o) {
+        b.puts++;
+        if (b.gate) await b.gate;
+        if (b.failPut) throw new Error('r2 down');
+        const buf = typeof v === 'string' ? Buffer.from(v) : Buffer.from(v instanceof Blob ? await v.arrayBuffer() : v);
+        objs.set(k, { buf, opts: o });
+        return {};
+      },
+      async get(k) {
+        if (b.failPut) throw new Error('r2 down');
+        const o = objs.get(k);
+        return o ? { text: async () => o.buf.toString(), json: async () => JSON.parse(o.buf.toString()) } : null;
+      },
+    };
+    return b;
+  };
+  const buckets = [];
+  const bucket64 = () => { const b = mkBucket(); buckets.push(b); return b; };
+  let el = { mode: 'ok' };
+  const elAnswer = { language_code: 'eng', text: 'ElevenLabs text.', words: [{ text: 'ElevenLabs', start: 0.1, end: 0.4, type: 'word', speaker_id: 'speaker_0', logprob: -0.01 }] };
+  let elForms = [];
+  const jsonRes = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { 'content-type': 'application/json' } });
+  globalThis.fetch = async (url, init = {}) => {
+    url = String(url);
+    const method = String(init.method || 'GET').toUpperCase();
+    if (url === EL_URL) {
+      if (init.body && typeof init.body.keys === 'function') elForms.push([...init.body.keys()]);
+      if (el.mode === 'status') return jsonRes(el.body, el.status);
+      if (el.mode === 'ok') return jsonRes(elAnswer);
+      return new Promise((resolve, reject) => {
+        if (init.signal) init.signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+      });
+    }
+    if (url.startsWith(SX)) {
+      const path = url.slice(SX.length);
+      if (method === 'POST' && path === '/files') return jsonRes({ id: 'file-1' }, 201);
+      if (method === 'POST' && path === '/transcriptions') return jsonRes({ id: 'tx-1', status: 'queued' }, 201);
+      if (method === 'GET' && path === '/transcriptions/tx-1') return jsonRes({ id: 'tx-1', status: 'completed', audio_duration_ms: 2500 });
+      if (method === 'GET' && path === '/transcriptions/tx-1/transcript') {
+        return jsonRes({ id: 'tx-1', tokens: [{ text: 'Soniox', start_ms: 100, end_ms: 400 }, { text: ' text.', start_ms: 420, end_ms: 700 }] });
+      }
+      if (method === 'DELETE') return new Response(null, { status: 204 });
+    }
+    return new Response('unexpected ' + url, { status: 599 });
+  };
+  const pending = [];
+  const ctx = { waitUntil: (p) => { pending.push(p); } };
+  const settle = async () => { while (pending.length) await Promise.all(pending.splice(0)); };
+  const envOf = (b) => ({ ELEVENLABS_API_KEY: 'srv-key', APP_PASSPHRASE: 'sesame', SONIOX_API_KEY: 'sx-key', SONIOX_FALLBACK_AFTER_MS: '150', TAKES: b });
+  const audioOf = (seed) => { const a = new Uint8Array(4096); for (let i = 0; i < a.length; i++) a[i] = (i * seed + 11) % 253; return a; };
+  const audioA = audioOf(7);
+  const mkUp = (o = {}) => {
+    const fd = new FormData();
+    if (o.byo) fd.append('api_key', 'byo-key'); else fd.append('passphrase', 'sesame');
+    fd.append('file', new Blob([o.audio || audioA], { type: o.type || 'audio/webm' }), 'recording.webm');
+    fd.append('file_format', 'other');
+    fd.append('timestamps_granularity', 'word');
+    fd.append('no_verbatim', 'true');
+    fd.append('tag_audio_events', 'false');
+    fd.append('diarize', 'false');
+    fd.append('stt_primary', 'elevenlabs');
+    fd.append('stt_backup', o.backup || 'none');
+    fd.append('keyterms_json', JSON.stringify(['metoprolol', 'hematochezia']));
+    if (!o.old) {
+      fd.append('save_take', o.save === undefined ? '1' : o.save);
+      fd.append('noise_suppression', 'true');
+      fd.append('echo_cancel', 'false');
+      fd.append('mic_gain', '3');
+      fd.append('surface', 'phone');
+    }
+    fd.append('rec_ms', '2500');
+    return new Request('https://dictation.test/api/transcribe', { method: 'POST', body: fd });
+  };
+  const take64 = async (b, o, env) => worker.default.fetch(mkUp(o), env || envOf(b), ctx);
+  const recOf = (b, hash) => { const o = b.objs.get('takes/' + hash + '.json'); return o ? JSON.parse(o.buf.toString()) : null; };
+  const shaA = sha64(audioA);
+
+  try {
+    // (a) an ordinary ElevenLabs take is saved as a pair
+    let b = bucket64();
+    el = { mode: 'ok' };
+    elForms = [];
+    let r = await take64(b);
+    const bodyA = await r.text();
+    await settle();
+    check('s64a: the take answers as before', r.status === 200 && bodyA === JSON.stringify(elAnswer), r.status + ' ' + bodyA.slice(0, 80));
+    check('s64a: exactly two objects are saved: the audio and its JSON, named by the audio fingerprint',
+      b.objs.size === 2 && b.objs.has('takes/' + shaA + '.webm') && b.objs.has('takes/' + shaA + '.json'), [...b.objs.keys()].join(','));
+    const aud = b.objs.get('takes/' + shaA + '.webm');
+    check('s64a: the saved audio is the upload, byte for byte', !!aud && Buffer.compare(aud.buf, Buffer.from(audioA)) === 0, aud && aud.buf.length);
+    check('s64a: ...typed audio/webm', !!aud && aud.opts && aud.opts.httpMetadata && aud.opts.httpMetadata.contentType === 'audio/webm', aud && JSON.stringify(aud.opts));
+    let j = recOf(b, shaA) || {};
+    check('s64a: the JSON says what was saved', j.v === 1 && j.audio_sha256 === shaA && j.audio_bytes === 4096 && j.audio_file === shaA + '.webm' &&
+      j.audio_type === 'audio/webm' && j.rec_ms === 2500 && j.route === 'batch' && !isNaN(Date.parse(j.saved_at)), JSON.stringify(j).slice(0, 300));
+    check('s64a: ...the RAW answer: text, and words with speakers and timings', j.ok === true && j.status === 200 && j.text === 'ElevenLabs text.' &&
+      j.answer && j.answer.words && j.answer.words[0].speaker_id === 'speaker_0' && j.answer.words[0].logprob === -0.01 && j.answer.language_code === 'eng' &&
+      j.error === null && j.first_error === null, JSON.stringify(j.answer));
+    check('s64a: ...which service and model wrote it', j.primary === 'elevenlabs' && j.provider === 'elevenlabs' && j.fallback === false &&
+      j.fallback_reason === null && j.model === 'scribe_v2_medical', [j.primary, j.provider, j.fallback, j.model].join('/'));
+    check('s64a: ...and the settings that produced it', JSON.stringify(j.keyterms) === '["metoprolol","hematochezia"]' && j.diarize === false &&
+      j.noise_suppression === true && j.echo_cancel === false && j.mic_gain === 3 && j.surface === 'phone',
+      JSON.stringify([j.keyterms, j.diarize, j.noise_suppression, j.echo_cancel, j.mic_gain, j.surface]));
+    const elKeys = elForms[0] || [];
+    check('s64a2: the device fields never reach ElevenLabs',
+      elKeys.length > 0 && !['save_take', 'noise_suppression', 'echo_cancel', 'mic_gain', 'surface', 'rec_ms', 'passphrase'].some((k) => elKeys.includes(k)), elKeys.join(','));
+
+    // (b) saving never holds up the answer
+    b = bucket64();
+    let release;
+    b.gate = new Promise((res) => { release = res; });
+    r = await take64(b);
+    const bodyB = await r.text();
+    check('s64b: the answer comes back while the save is still waiting on R2', r.status === 200 && bodyB === bodyA && b.objs.size === 0, r.status + ' / ' + b.objs.size);
+    release();
+    await settle();
+    check('s64b: ...and the save completes afterwards', b.objs.size === 2, b.objs.size);
+
+    // (c) the device's switch is off
+    b = bucket64();
+    r = await take64(b, { save: '0' });
+    await settle();
+    check('s64c: save_take=0 saves nothing', r.status === 200 && b.objs.size === 0 && b.puts === 0, b.objs.size);
+
+    // (d) a BYO key never spends the owner's storage
+    b = bucket64();
+    r = await take64(b, { byo: true });
+    await settle();
+    check('s64d: a take on its own ElevenLabs key is never saved', r.status === 200 && b.objs.size === 0 && b.puts === 0, b.objs.size);
+
+    // (d2) no bucket bound: exactly as before
+    r = await take64(null, {}, { ELEVENLABS_API_KEY: 'srv-key', APP_PASSPHRASE: 'sesame' });
+    const bodyD2 = await r.text();
+    let settleErr = null;
+    try { await settle(); } catch (e) { settleErr = e; }
+    check('s64d2: with no TAKES binding the take is unchanged', r.status === 200 && bodyD2 === bodyA && !settleErr, r.status + ' ' + settleErr);
+
+    // (e) R2 down: the take is unaffected and nothing throws
+    b = bucket64();
+    b.failPut = true;
+    r = await take64(b);
+    const bodyE = await r.text();
+    settleErr = null;
+    try { await settle(); } catch (e) { settleErr = e; }
+    check('s64e: R2 failing changes nothing about the take', r.status === 200 && bodyE === bodyA, r.status);
+    check('s64e: ...and the save fails quietly (no rejection)', settleErr === null, settleErr && settleErr.message);
+
+    // (f) a failed take is saved with its error; three failures and a success
+    //     of the SAME recording leave ONE pair, the success, noting the failure
+    b = bucket64();
+    el = { mode: 'status', status: 503, body: { detail: { message: 'service overloaded' } } };
+    r = await take64(b);
+    await settle();
+    j = recOf(b, shaA) || {};
+    check('s64f: a failed take is saved too, with its error', r.status === 503 && j.ok === false && j.status === 503 && /HTTP 503/.test(j.error || '') &&
+      j.text === null && j.answer === null && j.provider === null && j.model === null, JSON.stringify(j).slice(0, 300));
+    check('s64f: ...with its audio', b.objs.has('takes/' + shaA + '.webm'), [...b.objs.keys()].join(','));
+    await take64(b); await take64(b);
+    await settle();
+    el = { mode: 'ok' };
+    r = await take64(b);
+    await settle();
+    j = recOf(b, shaA) || {};
+    check('s64f: four uploads of one recording leave ONE pair', b.objs.size === 2, [...b.objs.keys()].join(','));
+    check('s64f: ...the success, noting the first try failed', j.ok === true && j.text === 'ElevenLabs text.' && /HTTP 503/.test(j.first_error || '') && j.error === null,
+      JSON.stringify([j.ok, j.first_error, j.error]));
+
+    // (g) a later failure never replaces a success
+    b = bucket64();
+    el = { mode: 'ok' };
+    await take64(b);
+    await settle();
+    el = { mode: 'status', status: 503, body: { detail: { message: 'service overloaded' } } };
+    await take64(b);
+    await settle();
+    j = recOf(b, shaA) || {};
+    check('s64g: a failing copy of a transcribed recording leaves the success', j.ok === true && j.text === 'ElevenLabs text.' && j.first_error === null,
+      JSON.stringify([j.ok, j.text, j.first_error]));
+
+    // (h) a take the backup wrote says so
+    b = bucket64();
+    el = { mode: 'hang' };
+    r = await take64(b, { backup: 'soniox' });
+    await r.text();
+    await settle();
+    j = recOf(b, shaA) || {};
+    check('s64h: a backup take names the backup, its model and why', j.ok === true && j.primary === 'elevenlabs' && j.provider === 'soniox' &&
+      j.fallback === true && /^ElevenLabs had not answered/.test(j.fallback_reason || '') && j.model === 'stt-async-v5' && j.text === 'Soniox text.',
+      JSON.stringify([j.provider, j.fallback, j.fallback_reason, j.model, j.text]));
+    check('s64h: ...and the raw answer carries no labels of ours', j.answer && !('stt_provider' in j.answer) && !('stt_fallback' in j.answer) && !('stt_note' in j.answer),
+      String(JSON.stringify(j.answer)).slice(0, 200));
+
+    // (i) audio no service can use is not saved
+    b = bucket64();
+    el = { mode: 'status', status: 400, body: { detail: { message: 'Audio file too short' } } };
+    r = await take64(b);
+    await settle();
+    check('s64i: a recording refused as too short is not saved', r.status === 400 && b.objs.size === 0, r.status + ' / ' + b.objs.size);
+
+    // (m) an iPhone's mp4
+    b = bucket64();
+    el = { mode: 'ok' };
+    await take64(b, { type: 'audio/mp4' });
+    await settle();
+    const mp4 = b.objs.get('takes/' + shaA + '.mp4');
+    j = recOf(b, shaA) || {};
+    check('s64m: an mp4 take is saved as .mp4, typed audio/mp4', !!mp4 && mp4.opts.httpMetadata.contentType === 'audio/mp4' &&
+      j.audio_type === 'audio/mp4' && j.audio_file === shaA + '.mp4', [...b.objs.keys()].join(',') + ' ' + j.audio_type);
+
+    // (n) an old client sends no switch and no device fields: saved, fields null
+    b = bucket64();
+    await take64(b, { old: true });
+    await settle();
+    j = recOf(b, shaA) || {};
+    check('s64n: an old client\'s take is saved with the device fields null', j.ok === true &&
+      j.noise_suppression === null && j.echo_cancel === null && j.mic_gain === null && j.surface === null,
+      JSON.stringify([j.noise_suppression, j.echo_cancel, j.mic_gain, j.surface]));
+
+    // (l) no secret is ever stored
+    const everything = buckets.map((bk) => [...bk.objs.values()].map((o) => o.buf.toString('latin1')).join('\n')).join('\n');
+    check('s64l: no access code or key anywhere in the bucket', everything.length > 0 && !/sesame|srv-key|sx-key|byo-key/.test(everything), everything.length);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 }
 
 console.log(failures === 0 ? 'ALL SCENARIOS PASSED' : failures + ' FAILURES');

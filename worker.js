@@ -518,6 +518,10 @@ async function handleTranscribeBatch(request, env, ctx) {
       startBackup: plan.backup ? () => startSttJob(plan.backup, job) : null,
       audioSecs: audioSecondsOf(incoming.get("rec_ms"), file.size),
     });
+    // Saved for analysis AFTER the answer is decided, never awaited here.
+    if (shouldArchive(env, sharedKey, get)) {
+      archiveInBackground(ctx, env, { audio: file, route: "batch", plan, out, get, recMs: incoming.get("rec_ms") });
+    }
     // parse = buffering/re-serializing the upload in the Worker;
     // el = the main service's round trip (upload + inference + response).
     return sttResponse(out, "parse;dur=" + (tParsed - tStart), tStart, "");
@@ -1066,6 +1070,125 @@ function sttResponse(out, before, tBase, after) {
       "server-timing": timing + (after || ""),
     },
   });
+}
+
+// ───── Saved takes (2026-12-01) ─────
+// The owner keeps every take for analysis, A/B tests of services and
+// settings, and training: "I want to save all recordings and transcript
+// pairs". R2 bucket eleven-takes, binding TAKES (wrangler.toml). Each take is
+// a pair named by the SHA-256 of its audio:
+//   takes/<sha256>.<webm|mp4|ogg>  the audio exactly as uploaded
+//   takes/<sha256>.json            the service's RAW answer (before the
+//                                  client's speaker filter) + what produced it
+// A re-upload of the same recording (a retry, the second copy of a stuck
+// upload, the background rescue) writes the same name, so it replaces the
+// pair instead of adding one, and a failure never replaces a success.
+// Rules, do not weaken any:
+//   - Saving starts after the answer is decided and is never awaited before
+//     the response (waitUntil): it can never slow, change or fail a take.
+//     Every R2 call is caught; a failure is dropped without a log line.
+//   - Only takes sent with the access code (the owner's key); never a BYO key;
+//     never when the device's switch is off (save_take=0).
+//   - Never the access code, a key or a request header: only the fields below.
+// This is PHI (patients' voices and note text), kept until deleted.
+const STT_MODELS = { elevenlabs: STT_MODEL_ID, soniox: SONIOX_MODEL, openai: OPENAI_STT_MODEL, mistral: MISTRAL_STT_MODEL };
+
+function shouldArchive(env, sharedKey, get) {
+  return Boolean(env && env.TAKES && typeof env.TAKES.put === "function" && sharedKey && get("save_take") !== "0");
+}
+
+function audioExtOf(type) {
+  return openAiFileName(type, "recording.webm").slice("recording.".length);
+}
+
+// "true" / "false" from the client, else null (an old client sends neither).
+function archiveBool(v) {
+  return v === "true" ? true : (v === "false" ? false : null);
+}
+
+// t: { audio (Blob), route ("batch" | "stream"), plan (sttPlan), out (sttRace),
+// get (the client's fields), recMs }. Never rejects.
+async function archiveTake(env, t) {
+  try {
+    const out = t.out;
+    const ok = out.status >= 200 && out.status < 300;
+    // A recording no service can use is not a take worth keeping.
+    if (!ok && !worthFallingBack({ ok: false, status: out.status, raw: out.body })) return;
+    const buf = await t.audio.arrayBuffer();
+    const hex = [...new Uint8Array(await crypto.subtle.digest("SHA-256", buf))]
+      .map((x) => x.toString(16).padStart(2, "0")).join("");
+    const jsonKey = "takes/" + hex + ".json";
+    let prev = null;
+    try {
+      const o = await env.TAKES.get(jsonKey);
+      if (o) prev = JSON.parse(await o.text());
+    } catch {
+      prev = null;
+    }
+    if (!ok && prev && prev.ok) return;
+
+    const audioType = t.audio.type || "audio/webm";
+    const audioFile = hex + "." + audioExtOf(audioType);
+    // The audio first, so a JSON's presence means its audio is there.
+    if (!prev) await env.TAKES.put("takes/" + audioFile, buf, { httpMetadata: { contentType: audioType } });
+
+    let body = null;
+    try { body = JSON.parse(out.body); } catch { body = null; }
+    if (!body || typeof body !== "object") body = {};
+    const provider = ok ? (body.stt_provider || t.plan.primary) : null;
+    let answer = null;
+    if (ok) {
+      answer = Object.assign({}, body);
+      delete answer.stt_provider;
+      delete answer.stt_fallback;
+      delete answer.stt_note;
+    }
+    let keyterms = [];
+    try {
+      keyterms = sanitizeKeyterms(JSON.parse(String(t.get("keyterms_json") || "[]")), { maxChars: 49, maxWords: 5, maxTerms: 1000 });
+    } catch {
+      keyterms = [];
+    }
+    const recMs = Number(t.recMs);
+    const gain = Number(t.get("mic_gain"));
+    const surface = t.get("surface");
+    const record = {
+      v: 1,
+      saved_at: new Date().toISOString(),
+      audio_file: audioFile,
+      audio_sha256: hex,
+      audio_bytes: buf.byteLength,
+      audio_type: audioType,
+      rec_ms: isFinite(recMs) && recMs > 0 ? Math.round(recMs) : null,
+      route: t.route,
+      ok,
+      status: out.status,
+      primary: t.plan.primary,
+      provider,
+      fallback: Boolean(body.stt_fallback),
+      fallback_reason: body.stt_fallback || null,
+      model: (provider && STT_MODELS[provider]) || null,
+      text: ok ? String(body.text || "") : null,
+      answer,
+      error: ok ? null : upstreamMessage(out.status, out.body),
+      first_error: prev ? (prev.first_error || (prev.ok ? null : prev.error)) || null : null,
+      keyterms,
+      diarize: t.get("diarize") === "true",
+      noise_suppression: archiveBool(t.get("noise_suppression")),
+      echo_cancel: archiveBool(t.get("echo_cancel")),
+      mic_gain: t.get("mic_gain") !== null && isFinite(gain) ? gain : null,
+      surface: surface === "phone" || surface === "desktop" ? surface : null,
+    };
+    await env.TAKES.put(jsonKey, JSON.stringify(record), { httpMetadata: { contentType: "application/json" } });
+  } catch {
+    // Never a take's problem.
+  }
+}
+
+function archiveInBackground(ctx, env, t) {
+  const p = archiveTake(env, t);
+  if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(p);
+  else p.catch(() => {});
 }
 
 // OpenAI names the container by the file name, so the name follows the

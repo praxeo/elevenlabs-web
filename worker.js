@@ -518,6 +518,10 @@ async function handleTranscribeBatch(request, env, ctx) {
       startBackup: plan.backup ? () => startSttJob(plan.backup, job) : null,
       audioSecs: audioSecondsOf(incoming.get("rec_ms"), file.size),
     });
+    // Saved for analysis AFTER the answer is decided, never awaited here.
+    if (shouldArchive(env, sharedKey, get)) {
+      archiveInBackground(ctx, env, { audio: file, route: "batch", plan, out, get, recMs: incoming.get("rec_ms") });
+    }
     // parse = buffering/re-serializing the upload in the Worker;
     // el = the main service's round trip (upload + inference + response).
     return sttResponse(out, "parse;dur=" + (tParsed - tStart), tStart, "");
@@ -627,9 +631,11 @@ async function handleTranscribeStream(request, env, ctx) {
 
     // ElevenLabs is the main service on a streamed take. With a backup set,
     // the Worker keeps its own copy of the audio it relays, so the backup can
-    // be sent the same take if ElevenLabs errors or stalls.
+    // be sent the same take if ElevenLabs errors or stalls. The same copy is
+    // what a saved take keeps (archiveTake), so it is kept for that too.
     const plan = sttPlan(get, env, sharedKey, true);
-    const kept = plan.backup ? [] : null;
+    const archiving = shouldArchive(env, sharedKey, get);
+    const kept = plan.backup || archiving ? [] : null;
     elCtrl = new AbortController();
 
     const pipe = new TransformStream();
@@ -720,11 +726,15 @@ async function handleTranscribeStream(request, env, ctx) {
       env, plan,
       tStart: tEnd, // the release: ElevenLabs' wait starts here whether or not it has taken every byte yet
       primary: jobFromFetch(upstream, elCtrl, 502),
-      startBackup: kept
+      startBackup: plan.backup
         ? () => startSttJob(plan.backup, { env, ctx, file: new Blob(kept, { type: mime }), fileName, get })
         : null,
       audioSecs: audioSecondsOf(end.rec_ms, bytes),
     });
+    // Saved for analysis AFTER the answer is decided, never awaited here.
+    if (archiving) {
+      archiveInBackground(ctx, env, { audio: new Blob(kept, { type: mime }), route: "stream", plan, out, get, recMs: end.rec_ms });
+    }
     // Measured from the end frame, so the numbers are the wait AFTER the
     // release and compare directly with the batch path's: el = end frame
     // to ElevenLabs' answer. open = how long the stream ran (the take).
@@ -1066,6 +1076,152 @@ function sttResponse(out, before, tBase, after) {
       "server-timing": timing + (after || ""),
     },
   });
+}
+
+// ───── Saved takes (2026-12-01) ─────
+// The owner keeps every take for analysis, A/B tests of services and
+// settings, and training: "I want to save all recordings and transcript
+// pairs". R2 bucket eleven-takes, binding TAKES (wrangler.toml). Each take is
+// a pair named by the SHA-256 of its audio:
+//   takes/<sha256>.<webm|mp4|ogg>  the audio exactly as uploaded
+//   takes/<sha256>.json            the service's RAW answer (before the
+//                                  client's speaker filter) + what produced it
+// A re-upload of the same recording (a retry, the second copy of a stuck
+// upload, the background rescue) writes the same name, so it replaces the
+// pair instead of adding one, and a failure never replaces a success.
+// Rules, do not weaken any:
+//   - Saving starts after the answer is decided and is never awaited before
+//     the response (waitUntil): it can never slow, change or fail a take.
+//     Every R2 call is caught; a failure is dropped without a log line.
+//   - Only takes sent with the access code (the owner's key); never a BYO key;
+//     never when the device's switch is off (save_take=0).
+//   - Never the access code, a key or a request header: only the fields below.
+// This is PHI (patients' voices and note text), kept until deleted.
+const STT_MODELS = { elevenlabs: STT_MODEL_ID, soniox: SONIOX_MODEL, openai: OPENAI_STT_MODEL, mistral: MISTRAL_STT_MODEL };
+
+function shouldArchive(env, sharedKey, get) {
+  return Boolean(env && env.TAKES && typeof env.TAKES.put === "function" && sharedKey && get("save_take") !== "0");
+}
+
+function audioExtOf(type) {
+  return openAiFileName(type, "recording.webm").slice("recording.".length);
+}
+
+// The container from the audio's own first bytes, so the saved name and type
+// are right even when the label is not (a relaunched recording is rebuilt
+// labelled audio/webm whatever the recorder made, e.g. an iPhone's mp4).
+// Unrecognised bytes fall back to the label.
+function audioContainerOf(bytes, declared) {
+  const d = String(declared || "");
+  const at = (i, s) => [...s].every((c, k) => bytes[i + k] === c.charCodeAt(0));
+  if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) {
+    return { ext: "webm", type: /webm/i.test(d) ? d : "audio/webm" };
+  }
+  if (at(4, "ftyp")) return { ext: "mp4", type: /mp4|m4a/i.test(d) ? d : "audio/mp4" };
+  if (at(0, "OggS")) return { ext: "ogg", type: /ogg/i.test(d) ? d : "audio/ogg" };
+  return { ext: audioExtOf(d), type: d || "audio/webm" };
+}
+
+// The keyterms a service was actually sent for this take: ElevenLabs gets the
+// whole list, Soniox what fits its context, Mistral the first 100, OpenAI none.
+function keytermsSentTo(service, get) {
+  try {
+    if (service === "openai") return [];
+    if (service === "mistral") return mistralBiasTerms(get);
+    if (service === "soniox") return (sonioxRequest("", get).context || {}).terms || [];
+    return sanitizeKeyterms(JSON.parse(String(get("keyterms_json") || "[]")), { maxChars: 49, maxWords: 5, maxTerms: 1000 });
+  } catch {
+    return [];
+  }
+}
+
+// "true" / "false" from the client, else null (an old client sends neither).
+function archiveBool(v) {
+  return v === "true" ? true : (v === "false" ? false : null);
+}
+
+// t: { audio (Blob), route ("batch" | "stream"), plan (sttPlan), out (sttRace),
+// get (the client's fields), recMs }. Never rejects.
+async function archiveTake(env, t) {
+  try {
+    const out = t.out;
+    const ok = out.status >= 200 && out.status < 300;
+    // A recording no service can use is not a take worth keeping.
+    if (!ok && !worthFallingBack({ ok: false, status: out.status, raw: out.body })) return;
+    const buf = await t.audio.arrayBuffer();
+    const hex = [...new Uint8Array(await crypto.subtle.digest("SHA-256", buf))]
+      .map((x) => x.toString(16).padStart(2, "0")).join("");
+    const jsonKey = "takes/" + hex + ".json";
+    let prev = null;
+    let prevUnread = false;
+    try {
+      const o = await env.TAKES.get(jsonKey);
+      if (o) prev = JSON.parse(await o.text());
+    } catch {
+      prevUnread = true; // a saved success may be there: a failure must not overwrite it
+    }
+    if (!ok && (prevUnread || (prev && prev.ok))) return;
+
+    // A replace keeps the name the audio was first saved under (it is not
+    // written again), so the JSON always names a file that exists.
+    const box = audioContainerOf(new Uint8Array(buf, 0, Math.min(16, buf.byteLength)), t.audio.type);
+    const audioFile = prev && prev.audio_file ? prev.audio_file : hex + "." + box.ext;
+    const audioType = prev && prev.audio_file && prev.audio_type ? prev.audio_type : box.type;
+    // The audio first, so a JSON's presence means its audio is there.
+    if (!prev) await env.TAKES.put("takes/" + audioFile, buf, { httpMetadata: { contentType: audioType } });
+
+    let body = null;
+    try { body = JSON.parse(out.body); } catch { body = null; }
+    if (!body || typeof body !== "object") body = {};
+    const provider = ok ? (body.stt_provider || t.plan.primary) : null;
+    let answer = null;
+    if (ok) {
+      answer = Object.assign({}, body);
+      delete answer.stt_provider;
+      delete answer.stt_fallback;
+      delete answer.stt_note;
+    }
+    const recMs = Number(t.recMs);
+    const gain = Number(t.get("mic_gain"));
+    const surface = t.get("surface");
+    const record = {
+      v: 1,
+      saved_at: new Date().toISOString(),
+      audio_file: audioFile,
+      audio_sha256: hex,
+      audio_bytes: buf.byteLength,
+      audio_type: audioType,
+      rec_ms: isFinite(recMs) && recMs > 0 ? Math.round(recMs) : null,
+      route: t.route,
+      ok,
+      status: out.status,
+      primary: t.plan.primary,
+      provider,
+      fallback: Boolean(body.stt_fallback),
+      fallback_reason: body.stt_fallback || null,
+      model: (provider && STT_MODELS[provider]) || null,
+      text: ok ? String(body.text || "") : null,
+      answer,
+      error: ok ? null : upstreamMessage(out.status, out.body),
+      first_error: prev ? (prev.first_error || (prev.ok ? null : prev.error)) || null : null,
+      // what the service that answered (else the main service) was sent
+      keyterms: keytermsSentTo(provider || t.plan.primary, t.get),
+      diarize: t.get("diarize") === "true",
+      noise_suppression: archiveBool(t.get("noise_suppression")),
+      echo_cancel: archiveBool(t.get("echo_cancel")),
+      mic_gain: t.get("mic_gain") !== null && isFinite(gain) ? gain : null,
+      surface: surface === "phone" || surface === "desktop" ? surface : null,
+    };
+    await env.TAKES.put(jsonKey, JSON.stringify(record), { httpMetadata: { contentType: "application/json" } });
+  } catch {
+    // Never a take's problem.
+  }
+}
+
+function archiveInBackground(ctx, env, t) {
+  const p = archiveTake(env, t);
+  if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(p);
+  else p.catch(() => {});
 }
 
 // OpenAI names the container by the file name, so the name follows the
@@ -2276,6 +2432,10 @@ right lower quadrant"></textarea>
         <summary>Diagnostics</summary>
         <div class="body">
           <label class="checkbox">
+            <input type="checkbox" id="saveTakes" checked />
+            <span>Save my dictations to the cloud for analysis<small class="hint">On by default. The recording and the service's raw text, kept on the server (access code only).</small></span>
+          </label>
+          <label class="checkbox">
             <input type="checkbox" id="streamUpload" />
             <span>Upload while you dictate<small class="hint">Off by default. Chrome and Edge only; a streamed take that hangs is not sent again.</small></span>
           </label>
@@ -2496,6 +2656,7 @@ right lower quadrant"></textarea>
   const appendModeEl     = document.getElementById("appendMode");
   const noiseSuppressEl  = document.getElementById("noiseSuppress");
   const streamUploadEl   = document.getElementById("streamUpload");
+  const saveTakesEl      = document.getElementById("saveTakes");
   const echoCancelEl     = document.getElementById("echoCancel");
   const diarizeEl        = document.getElementById("diarize");
   const filterPillEl     = document.getElementById("filterPill");
@@ -3467,6 +3628,9 @@ right lower quadrant"></textarea>
       // "on" from the old default is not mistaken for a choice.
       streamUpload:   streamUploadEl ? streamUploadEl.checked : false,
       streamUploadSet: Boolean(streamUploadEl && streamUploadEl.checked) || streamUploadSetByHand,
+      // per-device: whether the server saves this device's takes (recording +
+      // raw text, for analysis). Off on a device someone else dictates on.
+      saveTakes:      saveTakesEl ? saveTakesEl.checked : true,
       audioSeedVersion: audioSeedVersion, // additive: which iOS level seed has been applied (one-shot per version)
       audioUserTuned:   audioUserTuned,   // additive: user hand-tuned a mic-level slider — never auto-seed over it
       advancedOpen:   Boolean(advancedEl && advancedEl.open),
@@ -3550,6 +3714,7 @@ right lower quadrant"></textarea>
       // only one turned on by hand since (streamUploadSet) keeps it.
       streamUploadSetByHand = s.streamUploadSet === true;
       if (typeof s.streamUpload === "boolean" && streamUploadEl) streamUploadEl.checked = streamUploadSetByHand ? s.streamUpload : false;
+      if (typeof s.saveTakes === "boolean" && saveTakesEl) saveTakesEl.checked = s.saveTakes;
       if (typeof s.audioSeedVersion === "number")  audioSeedVersion = s.audioSeedVersion;
       if (typeof s.audioUserTuned   === "boolean") audioUserTuned   = s.audioUserTuned;
       if (typeof s.advancedOpen === "boolean" && advancedEl) advancedEl.open = s.advancedOpen;
@@ -4724,6 +4889,14 @@ right lower quadrant"></textarea>
       ["keyterms_json", precomputedBatchKeyterms || JSON.stringify(
         effectiveKeyterms(BATCH_KEYTERM_MAX_CHARS, BATCH_KEYTERM_MAX_TERMS)
       )], // [LATENCY] reuse the snapshot taken at session start; fall back if absent
+      // For the saved take only (Diagnostics switch + this device's mic
+      // settings, so an A/B can tell takes apart). The Worker stores them with
+      // the take and never sends them to a transcription service.
+      ["save_take", saveTakesEl && !saveTakesEl.checked ? "0" : "1"],
+      ["noise_suppression", String(noiseSuppressEl.checked)],
+      ["echo_cancel", String(echoCancelEl.checked)],
+      ["mic_gain", String(micGainEl.value)],
+      ["surface", bigButtonActive() ? "phone" : "desktop"],
     ];
   }
 
@@ -10048,7 +10221,7 @@ right lower quadrant"></textarea>
 
   for (const el of [
     apiKeyEl, sonioxKeyEl, passphraseEl, saveApiKeyEl, keytermsEl,
-    appendModeEl, startBeepEl, diarizeEl, streamUploadEl,
+    appendModeEl, startBeepEl, diarizeEl, streamUploadEl, saveTakesEl,
   ]) {
     el.addEventListener("change", saveSettings);
     el.addEventListener("input", saveSettings);

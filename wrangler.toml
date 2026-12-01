@@ -64,3 +64,15 @@ simple = { limit = 20, period = 60 }
 binding = "REPORTS_DB"
 database_name = "eleven-reports"
 database_id = "9e654567-1706-4fb7-9fb7-e3f51e8cefec"
+
+# Saved takes (2026-12-01): R2 bucket "eleven-takes". Every take sent with the
+# access code is saved as a pair named by the SHA-256 of its audio:
+# takes/<sha256>.webm (the audio as uploaded) + takes/<sha256>.json (the
+# service's raw answer and the settings that produced it). Not on a BYO key,
+# not from a device whose Diagnostics switch is off. PHI, kept until deleted
+# (an expiry is an R2 lifecycle rule in the dashboard). The bucket must exist
+# before a deploy: a binding to a missing bucket fails the build.
+# Download them all: rclone copy r2:eleven-takes/takes ./eleven-takes
+[[r2_buckets]]
+binding = "TAKES"
+bucket_name = "eleven-takes"

@@ -631,9 +631,11 @@ async function handleTranscribeStream(request, env, ctx) {
 
     // ElevenLabs is the main service on a streamed take. With a backup set,
     // the Worker keeps its own copy of the audio it relays, so the backup can
-    // be sent the same take if ElevenLabs errors or stalls.
+    // be sent the same take if ElevenLabs errors or stalls. The same copy is
+    // what a saved take keeps (archiveTake), so it is kept for that too.
     const plan = sttPlan(get, env, sharedKey, true);
-    const kept = plan.backup ? [] : null;
+    const archiving = shouldArchive(env, sharedKey, get);
+    const kept = plan.backup || archiving ? [] : null;
     elCtrl = new AbortController();
 
     const pipe = new TransformStream();
@@ -724,11 +726,15 @@ async function handleTranscribeStream(request, env, ctx) {
       env, plan,
       tStart: tEnd, // the release: ElevenLabs' wait starts here whether or not it has taken every byte yet
       primary: jobFromFetch(upstream, elCtrl, 502),
-      startBackup: kept
+      startBackup: plan.backup
         ? () => startSttJob(plan.backup, { env, ctx, file: new Blob(kept, { type: mime }), fileName, get })
         : null,
       audioSecs: audioSecondsOf(end.rec_ms, bytes),
     });
+    // Saved for analysis AFTER the answer is decided, never awaited here.
+    if (archiving) {
+      archiveInBackground(ctx, env, { audio: new Blob(kept, { type: mime }), route: "stream", plan, out, get, recMs: end.rec_ms });
+    }
     // Measured from the end frame, so the numbers are the wait AFTER the
     // release and compare directly with the batch path's: el = end frame
     // to ElevenLabs' answer. open = how long the stream ran (the take).

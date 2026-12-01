@@ -8260,6 +8260,10 @@ console.log('--- scenario 64: saved takes (R2) ---');
     const method = String(init.method || 'GET').toUpperCase();
     if (url === EL_URL) {
       if (init.body && typeof init.body.keys === 'function') elForms.push([...init.body.keys()]);
+      if (init.body && typeof init.body.getReader === 'function') {
+        const rd = init.body.getReader(); // a streamed take: the whole body first, as a real server needs
+        for (;;) { const { done } = await rd.read(); if (done) break; }
+      }
       if (el.mode === 'status') return jsonRes(el.body, el.status);
       if (el.mode === 'ok') return jsonRes(elAnswer);
       return new Promise((resolve, reject) => {
@@ -8449,6 +8453,52 @@ console.log('--- scenario 64: saved takes (R2) ---');
     check('s64n: an old client\'s take is saved with the device fields null', j.ok === true &&
       j.noise_suppression === null && j.echo_cancel === null && j.mic_gain === null && j.surface === null,
       JSON.stringify([j.noise_suppression, j.echo_cancel, j.mic_gain, j.surface]));
+
+    // (p) the streamed route ("Upload while you dictate") saves the take too
+    const streamTake64 = async (bk, opts, chunks, endOverride) => {
+      let ctl;
+      const body = new ReadableStream({ start(c) { ctl = c; } });
+      const resP = worker.default.fetch(new Request('https://dictation.test/api/transcribe-stream', {
+        method: 'POST', body, duplex: 'half', headers: { 'x-app-auth': 'sesame' },
+      }), envOf(bk), ctx);
+      ctl.enqueue(streamJson(STREAM_O, opts));
+      let bytes = 0;
+      for (const c of chunks) { ctl.enqueue(streamFrame(STREAM_A, c)); bytes += c.length; }
+      ctl.enqueue(streamJson(STREAM_E, Object.assign({ bytes, chunks: chunks.length, rec_ms: 3100 }, endOverride || {})));
+      ctl.close();
+      const res = await resP;
+      await res.text();
+      await settle();
+      return res;
+    };
+    const sOpts = (o = {}) => Object.assign({
+      file_format: 'other', timestamps_granularity: 'word', no_verbatim: 'true', tag_audio_events: 'false', diarize: 'false',
+      keyterms_json: JSON.stringify(['metoprolol']), file_name: 'recording.webm', mime: 'audio/webm;codecs=opus', stt_backup: 'none',
+      save_take: '1', noise_suppression: 'false', echo_cancel: 'true', mic_gain: '1', surface: 'desktop',
+    }, o);
+    const chunksP = [audioOf(3).slice(0, 3000), audioOf(5).slice(0, 1500), audioOf(9).slice(0, 700)];
+    const joinedP = Buffer.concat(chunksP.map((c) => Buffer.from(c)));
+    const shaP = sha64(joinedP);
+    b = bucket64();
+    el = { mode: 'ok' };
+    r = await streamTake64(b, sOpts(), chunksP);
+    j = recOf(b, shaP) || {};
+    const audP = b.objs.get('takes/' + shaP + '.webm');
+    check('s64p: a streamed take is saved: the streamed audio, byte for byte', r.status === 200 && !!audP && Buffer.compare(audP.buf, joinedP) === 0,
+      r.status + ' ' + [...b.objs.keys()].join(','));
+    check('s64p: ...with its JSON (route stream, the stream\'s type and length, the device fields)', j.ok === true && j.route === 'stream' &&
+      j.audio_type === 'audio/webm;codecs=opus' && j.rec_ms === 3100 && j.text === 'ElevenLabs text.' && j.surface === 'desktop' &&
+      j.echo_cancel === true && j.noise_suppression === false && j.mic_gain === 1, JSON.stringify([j.route, j.audio_type, j.rec_ms, j.text, j.surface]));
+
+    // (q) the switch is off: a streamed take saves nothing either
+    b = bucket64();
+    r = await streamTake64(b, sOpts({ save_take: '0' }), chunksP);
+    check('s64q: a streamed take from a device with the switch off is not saved', r.status === 200 && b.objs.size === 0 && b.puts === 0, b.objs.size);
+
+    // (r) a stream that fails its integrity check is refused and not saved
+    b = bucket64();
+    r = await streamTake64(b, sOpts(), chunksP, { bytes: 5199 });
+    check('s64r: a streamed take that fails its integrity check is not saved', r.status === 400 && b.objs.size === 0, r.status + ' / ' + b.objs.size);
 
     // (l) no secret is ever stored
     const everything = buckets.map((bk) => [...bk.objs.values()].map((o) => o.buf.toString('latin1')).join('\n')).join('\n');

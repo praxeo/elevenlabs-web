@@ -8232,7 +8232,7 @@ console.log('--- scenario 64: saved takes (R2) ---');
   const mkBucket = () => {
     const objs = new Map();
     const b = {
-      objs, gate: null, failPut: false, puts: 0,
+      objs, gate: null, failPut: false, failGet: 0, puts: 0,
       async put(k, v, o) {
         b.puts++;
         if (b.gate) await b.gate;
@@ -8243,6 +8243,7 @@ console.log('--- scenario 64: saved takes (R2) ---');
       },
       async get(k) {
         if (b.failPut) throw new Error('r2 down');
+        if (b.failGet > 0) { b.failGet--; throw new Error('r2 read failed'); }
         const o = objs.get(k);
         return o ? { text: async () => o.buf.toString(), json: async () => JSON.parse(o.buf.toString()) } : null;
       },
@@ -8270,6 +8271,8 @@ console.log('--- scenario 64: saved takes (R2) ---');
         if (init.signal) init.signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
       });
     }
+    if (url === 'https://api.openai.com/v1/audio/transcriptions') return jsonRes({ text: ' OpenAI text. ' });
+    if (url === 'https://api.mistral.ai/v1/audio/transcriptions') return jsonRes({ model: 'voxtral-small-transcribe-3-0', text: ' Mistral text. ', segments: [] });
     if (url.startsWith(SX)) {
       const path = url.slice(SX.length);
       if (method === 'POST' && path === '/files') return jsonRes({ id: 'file-1' }, 201);
@@ -8285,7 +8288,7 @@ console.log('--- scenario 64: saved takes (R2) ---');
   const pending = [];
   const ctx = { waitUntil: (p) => { pending.push(p); } };
   const settle = async () => { while (pending.length) await Promise.all(pending.splice(0)); };
-  const envOf = (b) => ({ ELEVENLABS_API_KEY: 'srv-key', APP_PASSPHRASE: 'sesame', SONIOX_API_KEY: 'sx-key', SONIOX_FALLBACK_AFTER_MS: '150', TAKES: b });
+  const envOf = (b) => ({ ELEVENLABS_API_KEY: 'srv-key', APP_PASSPHRASE: 'sesame', SONIOX_API_KEY: 'sx-key', OPENAI_API_KEY: 'oa-key', MISTRAL_API_KEY: 'mi-key', SONIOX_FALLBACK_AFTER_MS: '150', TAKES: b });
   const audioOf = (seed) => { const a = new Uint8Array(4096); for (let i = 0; i < a.length; i++) a[i] = (i * seed + 11) % 253; return a; };
   const audioA = audioOf(7);
   const mkUp = (o = {}) => {
@@ -8297,9 +8300,9 @@ console.log('--- scenario 64: saved takes (R2) ---');
     fd.append('no_verbatim', 'true');
     fd.append('tag_audio_events', 'false');
     fd.append('diarize', 'false');
-    fd.append('stt_primary', 'elevenlabs');
+    fd.append('stt_primary', o.primary || 'elevenlabs');
     fd.append('stt_backup', o.backup || 'none');
-    fd.append('keyterms_json', JSON.stringify(['metoprolol', 'hematochezia']));
+    fd.append('keyterms_json', JSON.stringify(o.keyterms || ['metoprolol', 'hematochezia']));
     if (!o.old) {
       fd.append('save_take', o.save === undefined ? '1' : o.save);
       fd.append('noise_suppression', 'true');
@@ -8500,9 +8503,64 @@ console.log('--- scenario 64: saved takes (R2) ---');
     r = await streamTake64(b, sOpts(), chunksP, { bytes: 5199 });
     check('s64r: a streamed take that fails its integrity check is not saved', r.status === 400 && b.objs.size === 0, r.status + ' / ' + b.objs.size);
 
+    // (v) the keyterms recorded are the ones the answering service received
+    b = bucket64();
+    el = { mode: 'ok' };
+    await take64(b, { primary: 'openai' });
+    await settle();
+    j = recOf(b, shaA) || {};
+    check('s64v: an OpenAI take records no keyterms (OpenAI is sent none)', j.ok === true && j.provider === 'openai' && j.model === 'gpt-transcribe' &&
+      Array.isArray(j.keyterms) && j.keyterms.length === 0, JSON.stringify([j.provider, j.keyterms]));
+    b = bucket64();
+    const many64 = Array.from({ length: 120 }, (_, i) => 'term number ' + i);
+    await take64(b, { primary: 'mistral', keyterms: many64 });
+    await settle();
+    j = recOf(b, shaA) || {};
+    check('s64v: a Mistral take records the first 100 keyterms it was sent', j.ok === true && j.provider === 'mistral' &&
+      Array.isArray(j.keyterms) && j.keyterms.length === 100 && j.keyterms[0] === 'term number 0' && j.keyterms[99] === 'term number 99',
+      JSON.stringify([j.provider, j.keyterms && j.keyterms.length]));
+
+    // (w) the container comes from the audio's own bytes, and the JSON always
+    //     names an audio file that exists
+    const mp4Bytes = new Uint8Array(4096);
+    mp4Bytes.set([0, 0, 0, 0x20, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]); // ....ftypisom
+    for (let i = 12; i < mp4Bytes.length; i++) mp4Bytes[i] = (i * 13) % 251;
+    const shaMp4 = sha64(mp4Bytes);
+    b = bucket64();
+    await take64(b, { audio: mp4Bytes, type: 'audio/webm' }); // an iPhone recording the client labelled webm (the journal's default)
+    await settle();
+    j = recOf(b, shaMp4) || {};
+    const mp4Obj = b.objs.get('takes/' + shaMp4 + '.mp4');
+    check('s64w: mp4 bytes labelled webm are saved as .mp4, typed audio/mp4', !!mp4Obj && mp4Obj.opts.httpMetadata.contentType === 'audio/mp4' &&
+      j.audio_file === shaMp4 + '.mp4' && j.audio_type === 'audio/mp4', [...b.objs.keys()].join(',') + ' ' + j.audio_type);
+    b = bucket64();
+    el = { mode: 'status', status: 503, body: { detail: { message: 'service overloaded' } } };
+    await take64(b, { type: 'audio/mp4' });
+    await settle();
+    el = { mode: 'ok' };
+    await take64(b, { type: 'audio/webm' }); // the same recording, retried with another label
+    await settle();
+    j = recOf(b, shaA) || {};
+    check('s64w: a retry with another label still names the audio file that was saved', j.ok === true && b.objs.has('takes/' + j.audio_file) &&
+      b.objs.size === 2, j.audio_file + ' in ' + [...b.objs.keys()].join(','));
+
+    // (x) a record that cannot be read is never overwritten by a failure
+    b = bucket64();
+    el = { mode: 'ok' };
+    await take64(b);
+    await settle();
+    b.failGet = 1;
+    el = { mode: 'status', status: 503, body: { detail: { message: 'service overloaded' } } };
+    await take64(b);
+    await settle();
+    j = recOf(b, shaA) || {};
+    check('s64x: when the saved record cannot be read, a failure does not overwrite it', j.ok === true && j.text === 'ElevenLabs text.',
+      JSON.stringify([j.ok, j.text]));
+    el = { mode: 'ok' };
+
     // (l) no secret is ever stored
     const everything = buckets.map((bk) => [...bk.objs.values()].map((o) => o.buf.toString('latin1')).join('\n')).join('\n');
-    check('s64l: no access code or key anywhere in the bucket', everything.length > 0 && !/sesame|srv-key|sx-key|byo-key/.test(everything), everything.length);
+    check('s64l: no access code or key anywhere in the bucket', everything.length > 0 && !/sesame|srv-key|sx-key|oa-key|mi-key|byo-key/.test(everything), everything.length);
   } finally {
     globalThis.fetch = realFetch;
   }

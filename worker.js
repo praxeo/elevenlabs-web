@@ -1107,6 +1107,34 @@ function audioExtOf(type) {
   return openAiFileName(type, "recording.webm").slice("recording.".length);
 }
 
+// The container from the audio's own first bytes, so the saved name and type
+// are right even when the label is not (a relaunched recording is rebuilt
+// labelled audio/webm whatever the recorder made, e.g. an iPhone's mp4).
+// Unrecognised bytes fall back to the label.
+function audioContainerOf(bytes, declared) {
+  const d = String(declared || "");
+  const at = (i, s) => [...s].every((c, k) => bytes[i + k] === c.charCodeAt(0));
+  if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) {
+    return { ext: "webm", type: /webm/i.test(d) ? d : "audio/webm" };
+  }
+  if (at(4, "ftyp")) return { ext: "mp4", type: /mp4|m4a/i.test(d) ? d : "audio/mp4" };
+  if (at(0, "OggS")) return { ext: "ogg", type: /ogg/i.test(d) ? d : "audio/ogg" };
+  return { ext: audioExtOf(d), type: d || "audio/webm" };
+}
+
+// The keyterms a service was actually sent for this take: ElevenLabs gets the
+// whole list, Soniox what fits its context, Mistral the first 100, OpenAI none.
+function keytermsSentTo(service, get) {
+  try {
+    if (service === "openai") return [];
+    if (service === "mistral") return mistralBiasTerms(get);
+    if (service === "soniox") return (sonioxRequest("", get).context || {}).terms || [];
+    return sanitizeKeyterms(JSON.parse(String(get("keyterms_json") || "[]")), { maxChars: 49, maxWords: 5, maxTerms: 1000 });
+  } catch {
+    return [];
+  }
+}
+
 // "true" / "false" from the client, else null (an old client sends neither).
 function archiveBool(v) {
   return v === "true" ? true : (v === "false" ? false : null);
@@ -1125,16 +1153,20 @@ async function archiveTake(env, t) {
       .map((x) => x.toString(16).padStart(2, "0")).join("");
     const jsonKey = "takes/" + hex + ".json";
     let prev = null;
+    let prevUnread = false;
     try {
       const o = await env.TAKES.get(jsonKey);
       if (o) prev = JSON.parse(await o.text());
     } catch {
-      prev = null;
+      prevUnread = true; // a saved success may be there: a failure must not overwrite it
     }
-    if (!ok && prev && prev.ok) return;
+    if (!ok && (prevUnread || (prev && prev.ok))) return;
 
-    const audioType = t.audio.type || "audio/webm";
-    const audioFile = hex + "." + audioExtOf(audioType);
+    // A replace keeps the name the audio was first saved under (it is not
+    // written again), so the JSON always names a file that exists.
+    const box = audioContainerOf(new Uint8Array(buf, 0, Math.min(16, buf.byteLength)), t.audio.type);
+    const audioFile = prev && prev.audio_file ? prev.audio_file : hex + "." + box.ext;
+    const audioType = prev && prev.audio_file && prev.audio_type ? prev.audio_type : box.type;
     // The audio first, so a JSON's presence means its audio is there.
     if (!prev) await env.TAKES.put("takes/" + audioFile, buf, { httpMetadata: { contentType: audioType } });
 
@@ -1148,12 +1180,6 @@ async function archiveTake(env, t) {
       delete answer.stt_provider;
       delete answer.stt_fallback;
       delete answer.stt_note;
-    }
-    let keyterms = [];
-    try {
-      keyterms = sanitizeKeyterms(JSON.parse(String(t.get("keyterms_json") || "[]")), { maxChars: 49, maxWords: 5, maxTerms: 1000 });
-    } catch {
-      keyterms = [];
     }
     const recMs = Number(t.recMs);
     const gain = Number(t.get("mic_gain"));
@@ -1178,7 +1204,8 @@ async function archiveTake(env, t) {
       answer,
       error: ok ? null : upstreamMessage(out.status, out.body),
       first_error: prev ? (prev.first_error || (prev.ok ? null : prev.error)) || null : null,
-      keyterms,
+      // what the service that answered (else the main service) was sent
+      keyterms: keytermsSentTo(provider || t.plan.primary, t.get),
       diarize: t.get("diarize") === "true",
       noise_suppression: archiveBool(t.get("noise_suppression")),
       echo_cancel: archiveBool(t.get("echo_cancel")),

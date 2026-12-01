@@ -89,7 +89,7 @@ Everything is in `localStorage`, scoped to one browser profile / device / origin
 Every take sent with the access code is saved as a pair in the R2 bucket `eleven-takes`, both files named by the SHA-256 of the audio:
 
 - `takes/<sha256>.webm` (`.mp4` from an iPhone): the audio exactly as uploaded.
-- `takes/<sha256>.json`: the service's **raw** answer (`text`, and `answer` with word timings and speaker labels from before the speaker filter), which service and model wrote it (`provider`, `model`, `fallback`), the keyterms sent, the speaker filter, the device's mic settings (`noise_suppression`, `echo_cancel`, `mic_gain`), `surface` (phone/desktop), `rec_ms`, `route`, and `saved_at`. A failed take is saved with its `error`; when a retry of the same recording succeeds it replaces the pair and keeps `first_error`.
+- `takes/<sha256>.json`: the service's **raw** answer (`text`, and `answer` with word timings and speaker labels from before the speaker filter), which service and model wrote it (`provider`, `model`, `fallback`), the keyterms that service actually received (OpenAI none, Mistral the first 100), the speaker filter, the device's mic settings (`noise_suppression`, `echo_cancel`, `mic_gain`), `surface` (phone/desktop), `rec_ms`, `route`, and `saved_at`. A failed take is saved with its `error`; when a retry of the same recording succeeds it replaces the pair and keeps `first_error`.
 
 Saving happens on the server after the answer has gone back, so it never slows or changes a dictation. Never saved: a device on its own ElevenLabs key, or a device whose Diagnostics switch is off. This is patient audio and note text, kept until deleted (an expiry is an R2 lifecycle rule in the dashboard).
 
@@ -106,7 +106,7 @@ acl = private
 no_check_bucket = true
 ```
 
-and run `rclone copy r2:eleven-takes/takes ./eleven-takes`. Each `.json` sits next to its audio, ready for a training set or an A/B run.
+and run `rclone copy r2:eleven-takes/takes ./eleven-takes`. Each `.json` sits next to its audio (its `audio_file` names it), ready for a training set or an A/B run. One file at a time works without rclone: `npx -y wrangler@4 r2 object get eleven-takes/takes/<file> --remote --file <file>`.
 
 ## Deploy
 

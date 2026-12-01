@@ -8,8 +8,6 @@ SetKeyDelay(0, 10)
 
 ; ===== CONFIG =====
 SPINUP         := 80           ; ms before the bar looks at the page (the desktop keeps the mic warm)
-MIC_WAIT_MS    := 3000         ; the page has not started recording this long after the press:
-                               ; the bar says the mic did NOT start (talking now is not recorded)
 MIN_HOLD       := 200          ; a tap shorter than this records nothing and ends quietly (grey
                                ; bar, no sound). Measured AFTER window activation + SPINUP, so the
                                ; real threshold is ~280 ms+.
@@ -67,6 +65,8 @@ SPACE_GUARD := false           ; swallows a still-held Space after a Ctrl+Space 
 X1_WAITING  := false           ; a back-button press is waiting to see if a second one follows
 PHASE       := ""              ; "hold" while a take records, "wait" while it is being transcribed
 WARNED_PRESS := false          ; a press made during the wait was told it records nothing (cleared once let go)
+TITLE_LIVE  := false           ; the dictation window's title has been SEEN following the page (it said
+                               ; REC during a take). Until then the bar reads nothing into the title.
 
 ; ===== On-screen state bar =====
 StateGui := ""
@@ -82,8 +82,13 @@ InitStateBar() {
     ; with display scaling — scale the box by hand so text never clips.
     BAR_W := Round(STATE_BAR_W * A_ScreenDPI / 96)
     BAR_H := Round(STATE_BAR_H * A_ScreenDPI / 96)
-    ; WS_EX_NOACTIVATE (never steals focus) + WS_EX_TRANSPARENT (click-through)
-    StateGui := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x08000000 +E0x00000020 -DPIScale", "Dictation state")
+    ; WS_EX_NOACTIVATE (never steals focus) + WS_EX_TRANSPARENT + WS_EX_LAYERED.
+    ; WS_EX_TRANSPARENT alone does NOT let clicks through to another program:
+    ; without WS_EX_LAYERED the bar swallowed every click on whatever it covered
+    ; in Cerner (2026-12-01, "it blocks my work"). A layered window must be given
+    ; its opacity (SetLayeredWindowAttributes, LWA_ALPHA) or it never shows.
+    StateGui := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x08000000 +E0x00000020 +E0x00080000 -DPIScale", "Dictation state")
+    DllCall("SetLayeredWindowAttributes", "Ptr", StateGui.Hwnd, "UInt", 0, "UChar", 230, "UInt", 2)
     StateGui.MarginX := 0
     StateGui.MarginY := 0
     StateGui.SetFont("s13 bold cWhite", "Segoe UI")
@@ -322,8 +327,9 @@ ReturnFocus() {
 ; when the dictation window loses focus (the browser cannot write the clipboard
 ; without it) and says so, instead of silently running out the 165 s clock.
 ; It also says when the page cannot reach its server (the page keeps trying,
-; and sends the recording again once it can).
-WaitForTranscript(label := "TRANSCRIBING…") {
+; and sends the recording again once it can) — only when this take's title was
+; seen following the page (readTitle), never from a title that may be stale.
+WaitForTranscript(label := "TRANSCRIBING…", readTitle := false) {
     global CLIP_TIMEOUT, DICT_HWND
     deadline := A_TickCount + CLIP_TIMEOUT * 1000
     shown := label
@@ -336,7 +342,7 @@ WaitForTranscript(label := "TRANSCRIBING…") {
         nextLook := A_TickCount + 500
         if !WinActive("ahk_id " DICT_HWND)
             want := "⚠ REFOCUS DICTATION", color := "7C2D12"
-        else if TitleHas("OFFLINE")
+        else if (readTitle && TitleHas("OFFLINE"))
             want := "TRANSCRIBING — NO CONNECTION", color := "9A3412"
         else
             want := label, color := "B45309"
@@ -413,7 +419,7 @@ ClearWarnedPress() {
 }
 
 RunTake(isHeld, waitRelease) {
-    global DICT_HWND, SPINUP, MIN_HOLD, CLICK_MS, HOLD_CAP_MS, CLIP_TIMEOUT, MIC_WAIT_MS
+    global DICT_HWND, SPINUP, MIN_HOLD, CLICK_MS, HOLD_CAP_MS, CLIP_TIMEOUT, TITLE_LIVE
     global STRIP_NEWLINES, TRAILING_SPACE, SENTINEL, PREV_HWND, AUTO_PASTE, PHASE
 
     A_Clipboard := ""
@@ -425,6 +431,17 @@ RunTake(isHeld, waitRelease) {
     pageTitle := DictTitle()
     titleOk := InStr(pageTitle, "Dictation", true) > 0
     failedBefore := InStr(pageTitle, "FAILED", true) > 0  ; an earlier take's FAILED is not this one's
+    ; "Dictation" in the title does NOT prove the title follows the page: the
+    ; installed app's own name says it too. In the field the bar said MIC
+    ; STARTING, then a red MIC NOT STARTED with a sound and a toast, on every
+    ; take, while the page was recording and transcribing fine — the title it
+    ; read never said REC (2026-12-01). So the bar waits for REC only on a
+    ; window whose title has been SEEN saying REC on an earlier take
+    ; (TITLE_LIVE); otherwise it says RECORDING at the press, as before the
+    ; title cues. And a missing REC is never a failure: only the page's own
+    ; FAILED appearing is (the page gives a mic 5 s to start, then writes
+    ; FAILED).
+    waitRec := titleOk && TITLE_LIVE
 
     if !ActivateWindow(DICT_HWND) {
         FailState("⚠ NO FOCUS")
@@ -437,17 +454,16 @@ RunTake(isHeld, waitRelease) {
     Sleep(SPINUP)
 
     ; Wait for release via PHYSICAL key state; the cap only catches a stuck key.
-    ; RECORDING is shown only once the page's title says REC — its recorder is
-    ; running. A mic the page has to open afresh can take a second or more, and
-    ; words said before the recorder starts are not recorded: the bar used to
-    ; say RECORDING at the press regardless (2026-11-24). While you talk, the
-    ; title also says when the page cannot reach its server, so a long
-    ; dictation into a dead connection is known while it is spoken.
+    ; On a window whose title follows the page, RECORDING is shown only once
+    ; the title says REC — the recorder is running (a mic the page has to open
+    ; afresh can take a second or more, and words said before it starts are
+    ; not recorded). While you talk, the title also says when the page cannot
+    ; reach its server, so a long dictation into a dead connection is known
+    ; while it is spoken.
     startTick := A_TickCount
     capped := false
     offline := false
-    recSeen := !titleOk                ; no readable title: trust the press, as before
-    noMicWarned := false
+    titleRec := false                  ; the title said REC during THIS take: it follows the page now
     micFailed := false
     shown := ""
     nextLook := A_TickCount
@@ -459,9 +475,9 @@ RunTake(isHeld, waitRelease) {
         if (A_TickCount >= nextLook) {
             nextLook := A_TickCount + 100
             t := titleOk ? DictTitle() : ""
-            if (!recSeen && InStr(t, "REC", true))
-                recSeen := true
-            nowOff := InStr(t, "OFFLINE", true) > 0
+            if (!titleRec && InStr(t, "REC", true))
+                titleRec := true
+            nowOff := titleRec && InStr(t, "OFFLINE", true) > 0
             ; FAILED appearing now (not left over from an earlier take) is THIS
             ; press: the mic did not start, or it died mid-take (the page's
             ; alarm). Either way, what is said from here is not recorded.
@@ -469,29 +485,22 @@ RunTake(isHeld, waitRelease) {
             if (failedNow && !failedBefore && !micFailed) {
                 micFailed := true
                 ErrBeep()
-                Notify(recSeen ? "The microphone FAILED during this dictation. Let go and check the dictation window before trusting the text."
-                               : "The microphone did NOT start: nothing you say now is recorded. Let go and check the dictation window.")
+                Notify(titleRec ? "The microphone FAILED during this dictation. Let go and check the dictation window before trusting the text."
+                                : "The microphone did NOT start: nothing you say now is recorded. Let go and check the dictation window.")
             }
             failedBefore := failedNow
             if micFailed {
-                want := recSeen ? "⚠ MIC FAILED — LET GO" : "⚠ MIC NOT STARTED — LET GO", color := "B91C1C"
-            } else if recSeen {
+                want := titleRec ? "⚠ MIC FAILED — LET GO" : "⚠ MIC NOT STARTED — LET GO", color := "B91C1C"
+            } else if (titleRec || !waitRec) {
                 want := nowOff ? "● REC — NO CONNECTION" : "● RECORDING"
                 color := nowOff ? "9A3412" : "B91C1C"
-            } else if (A_TickCount - startTick > MIC_WAIT_MS) {
-                want := "⚠ MIC NOT STARTED — LET GO", color := "B91C1C"
-                if !noMicWarned {
-                    noMicWarned := true
-                    ErrBeep()
-                    Notify("The microphone has not started: nothing you say now is recorded. Let go, check the dictation window (a permission prompt?), then press again.")
-                }
             } else
-                want := "○ MIC STARTING — WAIT", color := "B45309"
+                want := "○ MIC STARTING — WAIT", color := "B45309"   ; no sound, no toast: a wait, not a failure
             if (want != shown) {
                 shown := want
                 ShowState(want, color)
             }
-            if (recSeen && nowOff != offline) {
+            if (nowOff != offline) {
                 offline := nowOff
                 if offline {
                     ErrBeep()
@@ -503,6 +512,8 @@ RunTake(isHeld, waitRelease) {
     }
     heldMs := A_TickCount - startTick
     PHASE := "wait"                    ; from the release on, a new press records nothing: PushToTalk says so
+    if titleRec
+        TITLE_LIVE := true             ; seen following the page: later takes wait for its REC
 
     ; Stop recording. Refocus FIRST and verify — never fire F14 into Cerner.
     if (!ActivateWindow(DICT_HWND) && !ActivateWindow(DICT_HWND)) {
@@ -530,7 +541,7 @@ RunTake(isHeld, waitRelease) {
     ; Keep the dictation window focused until the clipboard write lands.
     label := capped ? "⚠ STOPPED AT " capMin " MIN — TRANSCRIBING…" : "TRANSCRIBING…"
     ShowState(label, "B45309")
-    if !WaitForTranscript(label) {
+    if !WaitForTranscript(label, titleRec) {
         FailState("⚠ TIMED OUT")
         Fail("Dictation FAILED: no transcript after " CLIP_TIMEOUT " s. Nothing was pasted. Check the dictation window.")
         ReturnFocus()
@@ -555,7 +566,9 @@ RunTake(isHeld, waitRelease) {
             ReturnFocus()
             return
         }
-        title := SettledTitle()
+        ; "will retry" tells you NOT to redictate: read it only from a title
+        ; seen following this take, never from one that may be an older take's.
+        title := titleRec ? SettledTitle() : ""
         if InStr(title, "will retry", true) {
             FailState("⚠ FAILED — WILL RETRY")
             Fail("Dictation FAILED: nothing was pasted. The recording is SAVED in the dictation window and is transcribed into its notes by itself once the connection is back — do not redictate.")
@@ -590,12 +603,20 @@ RunTake(isHeld, waitRelease) {
         ClipWait(2, 1)
     }
 
+    ; Text came back, so the page DID record. If its title never said REC, the
+    ; title does not follow the page here (or no longer does): stop reading
+    ; it, so the next take shows RECORDING at the press instead of MIC STARTING.
+    if !titleRec
+        TITLE_LIVE := false
+
     ; SUCCESS: silent — unless the page says to check the text (its title reads
     ; "Check": the mic started late so the first words may be missing, voices
     ; were cut, or the transcript may be incomplete). Then the bar stays amber
     ; until the next press. Read before focus leaves (the title follows the
-    ; clipboard by a moment).
-    outTitle := titleOk ? SettledTitle() : ""
+    ; clipboard by a moment) — and only from a title seen following this take:
+    ; a title stuck on an older take's FAILED would turn every good take into
+    ; a red "COPIED — VERIFY IT" that stays up.
+    outTitle := titleRec ? SettledTitle() : ""
     checkIt := InStr(outTitle, "Check", true) > 0
     ; text came back, but the page says something went wrong ("LINK DOWN" is
     ; the page's FAILED while a phone link is also down)
@@ -645,8 +666,9 @@ ClearSpaceGuard() {
 ; ===== Register the dictation window: focus it, press Win+F12 =====
 #F12::
 {
-    global DICT_HWND
+    global DICT_HWND, TITLE_LIVE
     DICT_HWND := WinActive("A")
+    TITLE_LIVE := false                ; a new window must show it follows the page before the bar reads it
     title := ""
     try title := WinGetTitle("ahk_id " DICT_HWND)
     ; Show WHICH window got registered — catches registering Cerner by mistake.

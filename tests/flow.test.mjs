@@ -8508,5 +8508,88 @@ console.log('--- scenario 64: saved takes (R2) ---');
   }
 }
 
+// 64s-u: the client's per-device off switch, and the device's mic settings
+// riding every upload (the Worker saves them with the take).
+{
+  const r64 = await worker.default.fetch(new Request('https://dictation.test/'), { ELEVENLABS_API_KEY: 'k', APP_PASSPHRASE: 'sesame' });
+  const html64 = await r64.text();
+  const store = {};
+  const mk64 = () => {
+    let w;
+    const sent = [];
+    const dom = new JSDOM(html64, {
+      runScripts: 'dangerously', url: 'https://dictation.test/',
+      beforeParse(win) {
+        w = win;
+        win.isSecureContext = true;
+        win.navigator.clipboard = { writeText: (t) => { win._clip = t; return Promise.resolve(); } };
+        win.URL.createObjectURL = () => 'blob:mock'; win.URL.revokeObjectURL = () => {};
+        win.AudioContext = MockAudioCtx;
+        win.navigator.mediaDevices = { getUserMedia: () => Promise.resolve(mockStream), addEventListener() {} };
+        win.MediaRecorder = class {
+          constructor() { this.state = 'inactive'; }
+          static isTypeSupported() { return false; }
+          start() { this.state = 'recording'; }
+          stop() { if (this.state === 'inactive') return; this.state = 'inactive'; if (this.ondataavailable) this.ondataavailable({ data: new win.Blob([new Uint8Array(4096)], { type: 'audio/webm' }) }); if (this.onstop) this.onstop(); }
+        };
+        win.fetch = (url, init) => {
+          const fd = init && init.body && init.body.get ? init.body : null;
+          if (fd && fd.get('file')) sent.push(fd);
+          return new Promise((r) => setTimeout(() => r({
+            ok: true, status: 200, headers: { get: () => null },
+            text: () => Promise.resolve(JSON.stringify({ text: 'Saved take.', words: [] })),
+          }), 20));
+        };
+        for (const k of Object.keys(store)) win.localStorage.setItem(k, store[k]);
+        if (!store.scribe_v2_settings_v9) win.localStorage.setItem('scribe_v2_settings_v9', JSON.stringify({ saveApiKey: true, micGranted: true }));
+        win.localStorage.setItem('scribe_v2_passphrase_v9', 'sesame');
+      },
+    });
+    return { dom, win: () => w, doc: dom.window.document, sent };
+  };
+  const take64c = async (d) => {
+    micRms = 0.05;
+    d.doc.getElementById('recordBtn').click();
+    await sleep(160);
+    d.doc.getElementById('recordBtn').click();
+    await sleep(600);
+  };
+
+  const A = mk64();
+  await sleep(300);
+  const boxA = A.doc.getElementById('saveTakes');
+  const labelA = boxA && boxA.closest('label');
+  check('s64s: Diagnostics has the switch, on by default', !!boxA && boxA.checked === true &&
+    !!labelA && labelA.textContent.includes('Save my dictations to the cloud for analysis') && !!boxA.closest('#diagnosticsSection'),
+    boxA ? String(boxA.checked) + ' ' + (labelA && labelA.textContent) : 'missing');
+  await take64c(A);
+  const f1 = A.sent[0];
+  check('s64t: a take sends the switch and the device\'s mic settings', !!f1 && f1.get('save_take') === '1' &&
+    f1.get('noise_suppression') === 'true' && f1.get('echo_cancel') === 'true' && f1.get('mic_gain') === '1' && f1.get('surface') === 'desktop',
+    f1 ? JSON.stringify(['save_take', 'noise_suppression', 'echo_cancel', 'mic_gain', 'surface'].map((k) => f1.get(k))) : 'no upload');
+
+  if (boxA) {
+    boxA.checked = false;
+    boxA.dispatchEvent(new (A.win().Event)('change'));
+  }
+  await sleep(400);
+  await take64c(A);
+  const f2 = A.sent[1];
+  check('s64u: with the switch off the next take says so (save_take=0)', !!f2 && f2.get('save_take') === '0', f2 ? f2.get('save_take') : 'no upload');
+  const savedA = JSON.parse(A.win().localStorage.getItem('scribe_v2_settings_v9') || '{}');
+  check('s64u: ...and the choice is saved on this device', savedA.saveTakes === false, JSON.stringify(savedA.saveTakes));
+  for (let i = 0; i < A.win().localStorage.length; i++) { const k = A.win().localStorage.key(i); store[k] = A.win().localStorage.getItem(k); }
+  A.dom.window.close();
+
+  const B = mk64();
+  await sleep(300);
+  const boxB = B.doc.getElementById('saveTakes');
+  check('s64u: ...it survives a reload', !!boxB && boxB.checked === false, boxB ? String(boxB.checked) : 'missing');
+  await take64c(B);
+  const f3 = B.sent[0];
+  check('s64u: ...and the reloaded page still sends save_take=0', !!f3 && f3.get('save_take') === '0', f3 ? f3.get('save_take') : 'no upload');
+  B.dom.window.close();
+}
+
 console.log(failures === 0 ? 'ALL SCENARIOS PASSED' : failures + ' FAILURES');
 process.exit(failures ? 1 : 0);

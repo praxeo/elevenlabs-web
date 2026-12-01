@@ -2405,6 +2405,10 @@ right lower quadrant"></textarea>
         <summary>Diagnostics</summary>
         <div class="body">
           <label class="checkbox">
+            <input type="checkbox" id="saveTakes" checked />
+            <span>Save my dictations to the cloud for analysis<small class="hint">On by default. The recording and the service's raw text, kept on the server (access code only).</small></span>
+          </label>
+          <label class="checkbox">
             <input type="checkbox" id="streamUpload" />
             <span>Upload while you dictate<small class="hint">Off by default. Chrome and Edge only; a streamed take that hangs is not sent again.</small></span>
           </label>
@@ -2625,6 +2629,7 @@ right lower quadrant"></textarea>
   const appendModeEl     = document.getElementById("appendMode");
   const noiseSuppressEl  = document.getElementById("noiseSuppress");
   const streamUploadEl   = document.getElementById("streamUpload");
+  const saveTakesEl      = document.getElementById("saveTakes");
   const echoCancelEl     = document.getElementById("echoCancel");
   const diarizeEl        = document.getElementById("diarize");
   const filterPillEl     = document.getElementById("filterPill");
@@ -3596,6 +3601,9 @@ right lower quadrant"></textarea>
       // "on" from the old default is not mistaken for a choice.
       streamUpload:   streamUploadEl ? streamUploadEl.checked : false,
       streamUploadSet: Boolean(streamUploadEl && streamUploadEl.checked) || streamUploadSetByHand,
+      // per-device: whether the server saves this device's takes (recording +
+      // raw text, for analysis). Off on a device someone else dictates on.
+      saveTakes:      saveTakesEl ? saveTakesEl.checked : true,
       audioSeedVersion: audioSeedVersion, // additive: which iOS level seed has been applied (one-shot per version)
       audioUserTuned:   audioUserTuned,   // additive: user hand-tuned a mic-level slider — never auto-seed over it
       advancedOpen:   Boolean(advancedEl && advancedEl.open),
@@ -3679,6 +3687,7 @@ right lower quadrant"></textarea>
       // only one turned on by hand since (streamUploadSet) keeps it.
       streamUploadSetByHand = s.streamUploadSet === true;
       if (typeof s.streamUpload === "boolean" && streamUploadEl) streamUploadEl.checked = streamUploadSetByHand ? s.streamUpload : false;
+      if (typeof s.saveTakes === "boolean" && saveTakesEl) saveTakesEl.checked = s.saveTakes;
       if (typeof s.audioSeedVersion === "number")  audioSeedVersion = s.audioSeedVersion;
       if (typeof s.audioUserTuned   === "boolean") audioUserTuned   = s.audioUserTuned;
       if (typeof s.advancedOpen === "boolean" && advancedEl) advancedEl.open = s.advancedOpen;
@@ -4853,6 +4862,14 @@ right lower quadrant"></textarea>
       ["keyterms_json", precomputedBatchKeyterms || JSON.stringify(
         effectiveKeyterms(BATCH_KEYTERM_MAX_CHARS, BATCH_KEYTERM_MAX_TERMS)
       )], // [LATENCY] reuse the snapshot taken at session start; fall back if absent
+      // For the saved take only (Diagnostics switch + this device's mic
+      // settings, so an A/B can tell takes apart). The Worker stores them with
+      // the take and never sends them to a transcription service.
+      ["save_take", saveTakesEl && !saveTakesEl.checked ? "0" : "1"],
+      ["noise_suppression", String(noiseSuppressEl.checked)],
+      ["echo_cancel", String(echoCancelEl.checked)],
+      ["mic_gain", String(micGainEl.value)],
+      ["surface", bigButtonActive() ? "phone" : "desktop"],
     ];
   }
 
@@ -10177,7 +10194,7 @@ right lower quadrant"></textarea>
 
   for (const el of [
     apiKeyEl, sonioxKeyEl, passphraseEl, saveApiKeyEl, keytermsEl,
-    appendModeEl, startBeepEl, diarizeEl, streamUploadEl,
+    appendModeEl, startBeepEl, diarizeEl, streamUploadEl, saveTakesEl,
   ]) {
     el.addEventListener("change", saveSettings);
     el.addEventListener("input", saveSettings);

@@ -8649,5 +8649,108 @@ console.log('--- scenario 64: saved takes (R2) ---');
   B.dom.window.close();
 }
 
+// ===== Scenario 65: the recording indicator is pinned to the top (2026-12-05) =====
+// The owner: "The recording status indicator should be essentially pinned to
+// the top of the window … I need to be able to see if we're actually
+// recording or not." The record band + the capture trace live in #recDock, a
+// sticky direct child of <main> (so it stays pinned through the notes AND the
+// settings), and a press still waiting for the mic says so on the band
+// ("Mic starting — wait", amber) instead of looking idle. jsdom has no layout,
+// so the stickiness itself is pinned by the CSS here (and was checked in a
+// real Chromium when it landed).
+console.log('--- scenario 65: the record band is pinned to the top and shows a slow mic start ---');
+{
+  const dock = doc.getElementById('recDock');
+  const mainEl = doc.querySelector('main');
+  const gridEl = doc.querySelector('main > .grid');
+  check('s65a: #recDock exists as a direct child of <main>', !!dock && dock.parentElement === mainEl, dock ? dock.parentElement && dock.parentElement.tagName : 'missing');
+  check('s65a: ...ahead of the notes and settings grid', !!dock && !!gridEl && !!(dock.compareDocumentPosition(gridEl) & 4));
+  check('s65a: ...holding the record band, its pills and the capture trace',
+    !!dock && ['recordBtn', 'bandPills', 'micPill', 'filterPill', 'recFeedback', 'waveCanvas', 'recTimer'].every((id) => dock.contains(doc.getElementById(id))));
+  check('s65a: the band is no longer inside the primary card (sticky there would stop at the settings)', !doc.getElementById('primaryCard').contains(doc.getElementById('recordBtn')));
+  check('s65b: the dock is sticky at the top of the window', /#recDock \{[^}]*position: sticky; top: 0;/.test(html));
+  check('s65b: ...with a background that follows the window wash (body -> main -> dock)', /main \{ background-color: inherit; \}/.test(html) && /#recDock \{[^}]*background-color: inherit;/.test(html));
+  check('s65b: the phone layout hides it (its overlay owns the screen)', html.includes('body.bigbtn main > #recDock { display: none; }') || /body\.bigbtn main > h1, body\.bigbtn main > \.grid, body\.bigbtn main > #recDock \{ display: none; \}/.test(html));
+
+  const st65 = { auto: true, pending: [], recorders: 0, classes: [] };
+  const dom65 = new JSDOM(html, {
+    runScripts: 'dangerously', url: 'https://dictation.test/',
+    beforeParse(win) {
+      win.isSecureContext = true;
+      Object.defineProperty(win.document, 'visibilityState', { value: 'visible', configurable: true });
+      win.URL.createObjectURL = () => 'blob:mock'; win.URL.revokeObjectURL = () => {};
+      win.AudioContext = MockAudioCtx; win.WebSocket = MockWS;
+      win.navigator.vibrate = () => true;
+      Object.defineProperty(win.navigator, 'clipboard', { value: { writeText: (t) => { win._clip = t; return Promise.resolve(); } }, configurable: true });
+      win.navigator.mediaDevices = { getUserMedia: () => {
+        micTrack.readyState = 'live'; micTrack.muted = false;
+        if (st65.auto) return Promise.resolve(mockStream);
+        return new Promise((res) => st65.pending.push(() => res(mockStream)));
+      }, addEventListener() {} };
+      win.MediaRecorder = class {
+        constructor() { this.state = 'inactive'; st65.recorders++; }
+        static isTypeSupported() { return false; }
+        start() { this.state = 'recording'; }
+        stop() {
+          if (this.state === 'inactive') return;
+          this.state = 'inactive';
+          if (this.ondataavailable) this.ondataavailable({ data: new win.Blob([new Uint8Array(2048)], { type: 'audio/webm' }) });
+          if (this.onstop) this.onstop();
+        }
+      };
+      win.fetch = (url) => {
+        if (String(url).includes('/api/ping')) return Promise.resolve({ ok: true, status: 204, headers: { get: () => null }, text: () => Promise.resolve('') });
+        return Promise.resolve({ ok: true, status: 200, headers: { get: () => null }, text: () => Promise.resolve('{"text":"Pinned take."}') });
+      };
+      win.localStorage.setItem('scribe_v2_settings_v9', JSON.stringify({ saveApiKey: true, micGranted: true }));
+      win.localStorage.setItem('elevenlabs_api_key_browser_v9', 'k-65');
+      win.addEventListener('error', (e) => { console.log('PAGE ERROR (65):', e.message); failures++; });
+    },
+  });
+  const W65 = dom65.window, D65 = W65.document;
+  const btn65 = () => D65.getElementById('recordBtn');
+  const key65 = (code) => D65.dispatchEvent(new W65.KeyboardEvent('keydown', { code: code }));
+  const slowStart65 = () => { micTrack.readyState = 'ended'; st65.auto = false; };
+  const micReady65 = () => { st65.auto = true; const p = st65.pending.splice(0); p.forEach((f) => f()); };
+  await sleep(250);
+  micRms = 0.05;
+  new W65.MutationObserver(() => st65.classes.push(btn65().className)).observe(btn65(), { attributes: true, attributeFilter: ['class'] });
+
+  // 65c: a warm mic starts in a few ms: the band goes straight to recording, no amber flicker.
+  st65.classes.length = 0;
+  key65('F13');
+  await sleep(300);
+  check('s65c: a warm press records at once', btn65().textContent.includes('Stop') && btn65().classList.contains('danger'), btn65().textContent);
+  check('s65c: ...and never flashes the "starting" face', !st65.classes.some((c) => c.includes('starting')), st65.classes.join(' | '));
+  key65('F14');
+  await sleep(600);
+  check('s65c: back to idle after the take', btn65().textContent === 'Start recording' && !btn65().classList.contains('starting'), btn65().textContent);
+
+  // 65d: a slow mic start: the band says it is NOT recording yet.
+  slowStart65();
+  key65('F13');
+  await sleep(400);
+  check('s65d: a press waiting on the mic shows "Mic starting — wait" on the band', btn65().textContent === 'Mic starting — wait' && btn65().classList.contains('starting'), btn65().textContent + ' / ' + btn65().className);
+  check('s65d: ...not the recording face, and no REC in the title (the AutoHotkey bar reads REC only once recording)', !btn65().classList.contains('danger') && !D65.title.includes('REC'), D65.title);
+  micReady65();
+  await sleep(300);
+  check('s65d: once the recorder runs it turns red "Stop recording", the starting face gone', btn65().textContent.includes('Stop') && btn65().classList.contains('danger') && !btn65().classList.contains('starting'), btn65().textContent + ' / ' + btn65().className);
+  key65('F14');
+  await sleep(600);
+  check('s65d: idle again after the take', btn65().textContent === 'Start recording' && btn65().className.trim() === 'primary', btn65().textContent + ' / ' + btn65().className);
+
+  // 65e: a click released before the slow mic started: the band does not stay amber.
+  slowStart65();
+  key65('F13');
+  await sleep(300);
+  key65('F14');
+  await sleep(30);
+  check('s65e: the band still says the mic is starting after the release (nothing recorded yet)', btn65().classList.contains('starting'), btn65().className);
+  micReady65();
+  await sleep(500);
+  check('s65e: the take ends at once and the band returns to idle (no amber left behind)', btn65().textContent === 'Start recording' && !btn65().classList.contains('starting') && !btn65().classList.contains('danger'), btn65().textContent + ' / ' + btn65().className);
+  dom65.window.close();
+}
+
 console.log(failures === 0 ? 'ALL SCENARIOS PASSED' : failures + ' FAILURES');
 process.exit(failures ? 1 : 0);

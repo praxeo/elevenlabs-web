@@ -1751,6 +1751,23 @@ const INDEX_HTML = `<!doctype html>
     .row > * { flex: 1; }
     .row button { flex: 0 0 auto; }
 
+    /* ── The record dock: the band + the capture trace, pinned to the top of
+       the window (2026-12-05) so whether a take is recording is always in
+       view, however far the notes or the settings are scrolled. Sticky inside
+       main (which spans the whole page), so it never scrolls away. Its
+       background follows the window wash (body -> main -> dock), so notes
+       scroll under it cleanly. The negative margins keep the resting layout
+       exactly where it was; the padding is the breathing room once pinned. ── */
+    main { background-color: inherit; }
+    #recDock {
+      position: sticky; top: 0; z-index: 5;
+      margin: -8px 0 -6px; padding: 8px 0 6px;
+      background-color: inherit;
+    }
+    /* Wide window: the dock stays over the notes column (the 360px settings
+       column + its 28px gap sit beside it). */
+    @media (min-width: 860px) { #recDock { margin-right: 388px; } }
+
     /* ── The record band: the one bold element. Its colour is the state. ── */
     #recBand { position: relative; }
     #recordBtn {
@@ -1765,13 +1782,22 @@ const INDEX_HTML = `<!doctype html>
     }
     #recordBtn:hover { background: #29323a; border-color: #46525d; }
     #recordBtn.danger { background: #b3261e; border-color: #e0463c; color: #fff; }
-    #recordBtn.danger::before { width: 16px; height: 16px; border-radius: 3px; background: #fff; box-shadow: none; }
+    #recordBtn.danger::before { width: 16px; height: 16px; border-radius: 3px; background: #fff; box-shadow: none; animation: none; }
     body[data-state="busy"] #recordBtn:not(.danger)  { border-color: var(--warn); color: var(--warn); }
     body[data-state="busy"] #recordBtn:not(.danger)::before { background: var(--warn); box-shadow: 0 0 0 5px rgba(242, 182, 64, 0.16); }
     body[data-state="ok"] #recordBtn:not(.danger)    { border-color: rgba(95, 224, 143, 0.6); }
     body[data-state="warn"] #recordBtn:not(.danger)  { border-color: var(--warn); }
     body[data-state="fail"] #recordBtn:not(.danger),
     body[data-state="alarm"] #recordBtn:not(.danger) { border-color: var(--danger); }
+    /* Pressed, but the mic has not started yet: NOT recording — say so, so the
+       pinned band never leaves "am I recording?" open. After the state rules
+       and as specific, so a leftover state colour (the last take's red) never
+       shows instead; never on at the same time as .danger. */
+    #recordBtn.starting, body[data-state] #recordBtn.starting { border-color: var(--warn); color: var(--warn); }
+    #recordBtn.starting::before, body[data-state] #recordBtn.starting::before {
+      background: transparent; box-shadow: inset 0 0 0 3px var(--warn);
+      animation: recpulse 1s ease-in-out infinite;
+    }
     #bandPills {
       position: absolute; right: 12px; top: 50%; transform: translateY(-50%);
       display: flex; flex-direction: column; align-items: flex-end; gap: 4px; pointer-events: none;
@@ -2024,7 +2050,7 @@ const INDEX_HTML = `<!doctype html>
       border-width: 7px; border-color: var(--danger); animation: stateEdgePulse 1.4s ease-in-out infinite;
     }
     @media (prefers-reduced-motion: reduce) {
-      #stateEdge, #recDot, #phoneRecBadge .recdot { animation: none !important; }
+      #stateEdge, #recDot, #phoneRecBadge .recdot, #recordBtn.starting::before { animation: none !important; }
       details.help > summary::after, button, body { transition: none !important; }
     }
     #timingReadout {
@@ -2057,7 +2083,7 @@ const INDEX_HTML = `<!doctype html>
        phone's dictations are a scrolling notes list, and the record control is
        a floating button, so earlier notes stay in view and can be added to. */
     #bigUi, #bigReturnBtn { display: none; }
-    body.bigbtn main > h1, body.bigbtn main > .grid { display: none; }
+    body.bigbtn main > h1, body.bigbtn main > .grid, body.bigbtn main > #recDock { display: none; }
     body.bigbtn #bigUi {
       display: flex; flex-direction: column; position: fixed; inset: 0;
       z-index: 40; padding: 10px 12px 0; gap: 8px;
@@ -2234,31 +2260,39 @@ const INDEX_HTML = `<!doctype html>
 <main>
   <h1>Dictation</h1>
 
+  <!-- The record dock (2026-12-05, the owner: "pinned to the top of the window
+       … I need to be able to see if we're actually recording or not"): the
+       record band and the capture trace stay at the top of the window however
+       far the notes or the settings are scrolled. A direct child of main, not
+       of the primary card, so it stays pinned through the settings too. -->
+  <div id="recDock">
+    <!-- The record band: the one control that matters, coloured by state
+         (#recordBtn.danger while recording, .starting while the press waits for
+         the mic, body[data-state] otherwise — the same derived state the window
+         wash uses). The capture trace docks directly under it while a take is
+         running. -->
+    <div id="recBand">
+      <button id="recordBtn" class="primary">Start recording</button>
+      <!-- The band's readouts: the mic, and the speaker filter (2026-11-21,
+           the owner: "That's a key feature") — a tap turns the filter on or
+           off between takes, so its state is visible on every take. -->
+      <div id="bandPills">
+        <span id="micPill" class="pill">mic off</span>
+        <button id="filterPill" class="pill on" type="button" aria-pressed="true">Speaker filter ✓</button>
+      </div>
+    </div>
+    <div id="recFeedback" style="display:none">
+      <div class="recfb-row">
+        <span id="recDot"></span>
+        <span id="recState">Listening…</span>
+        <span id="recTimer">0:00</span>
+      </div>
+      <canvas id="waveCanvas"></canvas>
+    </div>
+  </div>
+
   <div class="grid">
     <section class="card" id="primaryCard">
-      <!-- The record band: the one control that matters, coloured by state
-           (#recordBtn.danger while recording, body[data-state] otherwise —
-           the same derived state the window wash uses). The capture trace
-           docks directly under it while a take is running. -->
-      <div id="recBand">
-        <button id="recordBtn" class="primary">Start recording</button>
-        <!-- The band's readouts: the mic, and the speaker filter (2026-11-21,
-             the owner: "That's a key feature") — a tap turns the filter on or
-             off between takes, so its state is visible on every take. -->
-        <div id="bandPills">
-          <span id="micPill" class="pill">mic off</span>
-          <button id="filterPill" class="pill on" type="button" aria-pressed="true">Speaker filter ✓</button>
-        </div>
-      </div>
-      <div id="recFeedback" style="display:none">
-        <div class="recfb-row">
-          <span id="recDot"></span>
-          <span id="recState">Listening…</span>
-          <span id="recTimer">0:00</span>
-        </div>
-        <canvas id="waveCanvas"></canvas>
-      </div>
-
       <!-- One line on purpose: .status is pre-wrap, so source indentation
            rendered as ragged indents + hard breaks in a tiny window. -->
       <div class="status" id="status">Hold Ctrl+Space to talk, or tap it to start and stop. Keep this window in front until the beep, then paste.</div>
@@ -3161,6 +3195,10 @@ right lower quadrant"></textarea>
   // AutoHotkey bar said RECORDING at the press, and speech before the recorder
   // starts is not in the recording. A warm mic starts in a few ms.
   const LATE_START_WARN_MS    = 700;
+  // A press still waiting for the mic this long turns the record band amber
+  // ("Mic starting — wait") until the recorder runs: the band is pinned to the
+  // top of the window, and pressed-but-not-recording must never look idle.
+  const BAND_STARTING_AFTER_MS = 150;
   // The recorder must report its stop within this long; past it the take is
   // finalized anyway from the chunks it already delivered (degraded: the
   // last second may be missing).
@@ -6405,6 +6443,12 @@ right lower quadrant"></textarea>
     try { if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(function () {}); } catch (e) {}
     startInFlight = true;
     updatePhoneChrome(); // the phone's button shows the start (busy), not the idle record dot
+    // The pinned band says when a press is still waiting for the mic (not
+    // recording yet). A warm mic starts in a few ms: the short delay keeps
+    // that from flickering the band amber on every press.
+    const bandStartTimer = setTimeout(function () {
+      if (startInFlight && !recording) setBandStarting(true);
+    }, BAND_STARTING_AFTER_MS);
     try {
       await startRecordingWork();
     } catch (err) {
@@ -6423,9 +6467,27 @@ right lower quadrant"></textarea>
         failBeep();
       }
     } finally {
+      clearTimeout(bandStartTimer);
       startInFlight = false;
+      setBandStarting(false);
       updatePhoneChrome();
     }
+  }
+
+  // The record band's "the mic is starting" face (2026-12-05): amber, and its
+  // words say it is NOT recording yet. Purely presentational — recording,
+  // the title and the window wash are untouched (the AutoHotkey bar reads REC
+  // from the title only once the recorder runs).
+  function setBandStarting(on) {
+    try {
+      if (on) {
+        recordBtn.classList.add("starting");
+        recordBtn.textContent = "Mic starting — wait";
+      } else if (recordBtn.classList.contains("starting")) {
+        recordBtn.classList.remove("starting");
+        if (!recording) recordBtn.textContent = "Start recording";
+      }
+    } catch (e) {}
   }
 
   // A press that arrives while the mic is still starting AND after that take's
@@ -6766,6 +6828,7 @@ right lower quadrant"></textarea>
     stopping = false;
     refreshNoteLocks(); // lock the box: the live/finalize path owns its text now
     recordBtn.textContent = "Stop recording";
+    recordBtn.classList.remove("starting");
     recordBtn.classList.add("danger");
     setMicPill("rec");
     updateAppendChip();

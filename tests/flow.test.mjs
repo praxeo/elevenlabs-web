@@ -741,10 +741,22 @@ check('preset definitions injected into the page', !!presetSrc);
 const PRESETS = JSON.parse(presetSrc[1]);
 const alwaysTerms = PRESETS.filter((p) => p.always).flatMap((p) => p.terms);
 const optional = PRESETS.filter((p) => !p.always);
-// The always-on tier is optional: none ships since 2026-09-29 (Scribe v2
-// Medical got the clinical clips right without the old standard list). The
-// always-on checks below hold either way; with none shipped they reduce to
-// "nothing checked + empty box sends no keyterms at all" (no surcharge).
+// The always-on tier: since 2026-12-06 one list ships, "core" — 17 terms a
+// replay of the owner's saved takes showed being missed and the list fixing.
+// The always-on checks below hold for any always-on list.
+const core = PRESETS.find((p) => p.id === 'core');
+check('s18: the core list ships always-on with 17 terms', !!core && core.always === true && core.terms.length === 17,
+  core && (core.always + ' ' + core.terms.length));
+check('s18: core carries the phrase that fixed "not on any coagulation", and the word',
+  !!core && core.terms.includes('any anticoagulation') && core.terms.includes('anticoagulation'));
+check('s18: core leaves out the terms that pulled a near-twin the wrong way',
+  !!core && !core.terms.some((t) => /neurovascularly intact|parovarian cyst/i.test(t)), core && JSON.stringify(core.terms));
+check('s18: every core term is one ElevenLabs accepts (< 50 chars, <= 5 words)',
+  !!core && core.terms.every((t) => t.length < 50 && t.split(' ').length <= 5));
+const erList = PRESETS.find((p) => p.id === 'er');
+check('s18: core + the ER shift list stay under the 100-term billing floor (room for a few custom terms)',
+  !!erList && new Set(alwaysTerms.concat(erList.terms).map((t) => t.toLowerCase())).size <= 90,
+  erList && new Set(alwaysTerms.concat(erList.terms).map((t) => t.toLowerCase())).size);
 check('ships at least one optional preset', optional.length > 0, optional.length);
 const preset1 = optional[0];
 const p1Term = preset1.terms.find((t) => !alwaysTerms.includes(t));
@@ -815,7 +827,7 @@ await sleep(300);
 const ktD = JSON.parse(fetchCalls[fetchCalls.length - 1].form.get('keyterms_json'));
 check('unchecking removes preset terms from the next call', !ktD.includes(p1Term));
 check('always-on terms survive with box empty and nothing checked', alwaysTerms.every((t) => ktD.includes(t)), ktD.length + ' terms');
-check('box empty + nothing checked sends ONLY the always-on terms (none shipped = no keyterms, no surcharge)',
+check('box empty + nothing checked sends ONLY the always-on terms',
   ktD.length === new Set(alwaysTerms.map((t) => t.toLowerCase())).size, ktD.length + ' terms');
 
 // ===== Scenario 19: phone mic session =====

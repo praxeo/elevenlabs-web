@@ -3578,7 +3578,7 @@ right lower quadrant"></textarea>
     const bt = effectiveKeyterms(BATCH_KEYTERM_MAX_CHARS, BATCH_KEYTERM_MAX_TERMS).length;
     keytermHintEl.innerHTML =
       "Scribe biases toward these terms (one per line) plus the checked lists" +
-      (alwaysCount ? " and " + alwaysCount + " always-on standard terms" : "") + ". " +
+      (alwaysCount ? " and " + alwaysCount + " built-in clinical terms that every device sends" : "") + ". " +
       "<strong>Keyterms add ~20 % to cost.</strong> " +
       "Batch sends " + bt + " / 1000 (each &lt; 50 chars).";
   }

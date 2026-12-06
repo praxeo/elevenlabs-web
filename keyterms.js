@@ -1,20 +1,57 @@
 // Deployer-curated keyterm lists, merged client-side with the user's custom
 // terms on every dictation. Each list renders as a checkbox in the Keyterms
 // section (checked ids persist per browser as `presetIds` in the v9
-// settings). A list marked `always: true` would instead ride every dictation
-// with no checkbox. None ships since 2026-09-29: the standard list was
-// dropped after testing in WhisperInk showed Scribe v2 Medical doesn't need
-// it. A dictation with nothing checked and no custom terms therefore sends
-// no keyterms and pays no keyterm surcharge.
+// settings). A list marked `always: true` instead rides every dictation with
+// no checkbox, on every device (the phone included), so it needs no
+// per-device setup.
+//
+// The always-on "core" list (2026-12-06) holds ONLY terms a replay of the
+// owner's saved takes showed being missed, and that the list fixed without
+// pulling a similar phrase the wrong way. Keep it that way: a term the
+// services already get right buys nothing, and every term can pull a
+// near-twin toward itself. Two were tested and LEFT OUT for exactly that:
+//   "neurovascularly intact" turned a dictated "neurologically intact"
+//     (a spine note; three runs on two models agreed) into it;
+//   "parovarian cyst" turned "ovarian cyst" into it.
+// "any anticoagulation" is there because "not on any anticoagulation" came
+// out as "not on any coagulation" on BOTH Scribe models (the "an" sounds run
+// together); "anticoagulation" alone did not fix it, the phrase did.
 //
 // Cost: any keyterms add ~20 %, and over 100 terms ElevenLabs bills each
 // request as at least 20 s of audio (the wound care list alone is over 100).
-// Terms must be < 50 chars and <= 5 words. If the 1000-term cap is hit, the
-// user's custom terms win, then checked lists, then `always` lists.
+// Keep the always-on list small. Terms must be < 50 chars and <= 5 words. If
+// the 1000-term cap is hit, the user's custom terms win, then checked lists,
+// then `always` lists (Mistral takes only the first 100, in that order).
 // To add or edit a list: change this array and push to main (Workers Builds
 // deploys it; the page is served no-store, so every device picks it up on
 // its next load).
 export const KEYTERM_PRESETS = [
+  {
+    id: "core",
+    label: "Built-in clinical terms",
+    always: true,
+    terms: [
+      // Each one was missed in the owner's saved takes (Scribe v2 Medical
+      // and/or Scribe v3) and fixed by the list in a replay, 2026-12-06.
+      "melena",                          // "Melina"
+      "paronychia",
+      "MVC",                             // "And they say"
+      "clindamycin",                     // "Coin demarson"
+      "cefpodoxime",                     // "cefadoxim", "cefdinir"
+      "aphthous",                        // "Aptous", "Aptus"
+      "bronchiolitis",                   // "bronchitis"
+      "spondylodiscitis",                // v3: "spinal discitis", "spongiotic dermatitis"
+      "pleuritic",                       // v3: "aortic"
+      "status post",                     // v3: "says post"
+      "pitting edema",                   // "Pit and edema"; v3 dropped "pitting"
+      "radiographically occult",         // "radi occult", "radiocult"
+      "retained products of conception", // "Return of product to conception"
+      "radiograph",                      // "Abdomen pretty rough"
+      "tenderness to palpation",         // "tenderness upon patient"
+      "anticoagulation",
+      "any anticoagulation",             // "not on any coagulation" (both models)
+    ],
+  },
   {
     id: "wound",
     label: "Wound care clinic",

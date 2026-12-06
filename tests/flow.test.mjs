@@ -8757,5 +8757,282 @@ console.log('--- scenario 65: the record band is pinned to the top and shows a s
   dom65.window.close();
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// 66. ElevenLabs Scribe v3 as its own service (2026-12-06). The owner's A/B on
+//     232 saved takes: better on short isolated terms, worse on some long-take
+//     medical terms, so it is a CHOICE in Options, never the default. Worker:
+//     the same ElevenLabs request with model_id scribe_v3 + numbers_format
+//     digits (v2 Medical's request unchanged), the ElevenLabs key (shared or
+//     BYO), v2 Medical as a backup for it and it as a backup for v2 Medical,
+//     the saved take naming scribe_v3. Client: offered in both lists, the
+//     choice rides the upload and persists, a v3 take says so, and the one
+//     full stop v3 ends a take with is dropped (never an abbreviation's, a
+//     question mark, or a v2 Medical take's).
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('--- scenario 66: ElevenLabs Scribe v3 as its own service ---');
+{
+  const realFetch = globalThis.fetch;
+  const EL_URL = 'https://api.elevenlabs.io/v1/speech-to-text';
+  let modes = {};   // model_id -> 'ok' | 'hang' | 'status'
+  let calls = [];
+  const jsonRes = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { 'content-type': 'application/json' } });
+  globalThis.fetch = async (url, init = {}) => {
+    url = String(url);
+    const rec = { url, headers: init.headers || {}, form: init.body && typeof init.body.get === 'function' ? init.body : null };
+    calls.push(rec);
+    if (url === EL_URL) {
+      const model = rec.form ? rec.form.get('model_id') : null;
+      const mode = modes[model] || 'ok';
+      if (mode === 'status') return jsonRes({ detail: { message: 'internal error' } }, 500);
+      if (mode === 'hang') {
+        return new Promise((resolve, reject) => {
+          if (init.signal) init.signal.addEventListener('abort', () => { rec.aborted = true; reject(new DOMException('aborted', 'AbortError')); });
+        });
+      }
+      return jsonRes({ language_code: 'eng', text: model === 'scribe_v3' ? 'Urinary tract infection.' : 'Urinary tract infection',
+        words: [{ text: 'Urinary', start: 0.1, end: 0.4, type: 'word', speaker_id: 'speaker_0' }] });
+    }
+    if (url === 'https://api.mistral.ai/v1/audio/transcriptions') return jsonRes({ model: 'voxtral-small-transcribe-3-0', text: ' Mistral text. ', segments: [] });
+    return new Response('unexpected ' + url, { status: 599 });
+  };
+  const objs = new Map();
+  const bucket = {
+    async put(k, v) { objs.set(k, typeof v === 'string' ? v : Buffer.from(v instanceof Blob ? await v.arrayBuffer() : v)); return {}; },
+    async get(k) { const o = objs.get(k); return o ? { text: async () => String(o) } : null; },
+  };
+  const pending = [];
+  const ctx = { waitUntil: (pr) => { pending.push(pr); } };
+  const settle = async () => { while (pending.length) await Promise.all(pending.splice(0)); };
+  const env66 = { ELEVENLABS_API_KEY: 'srv-key', APP_PASSPHRASE: 'sesame', MISTRAL_API_KEY: 'mi-key', SONIOX_FALLBACK_AFTER_MS: '150', TAKES: bucket };
+  let seed = 3;
+  const mkUp = (o = {}) => {
+    const a = new Uint8Array(4096); seed++; for (let i = 0; i < a.length; i++) a[i] = (i * seed + 5) % 251;
+    const fd = new FormData();
+    if (o.byo) fd.append('api_key', 'byo-key'); else fd.append('passphrase', 'sesame');
+    fd.append('file', new Blob([a], { type: 'audio/webm' }), 'recording.webm');
+    fd.append('file_format', 'other');
+    fd.append('timestamps_granularity', 'word');
+    fd.append('no_verbatim', 'true');
+    fd.append('tag_audio_events', 'false');
+    fd.append('diarize', String(Boolean(o.diarize)));
+    fd.append('keyterms_json', JSON.stringify(['melena', 'spondylodiscitis']));
+    if (o.primary) fd.append('stt_primary', o.primary);
+    if (o.backup) fd.append('stt_backup', o.backup);
+    return new Request('https://dictation.test/api/transcribe', { method: 'POST', body: fd });
+  };
+  const elCalls = () => calls.filter((c) => c.url === EL_URL);
+  const savedJson = () => [...objs.entries()].filter(([k]) => k.endsWith('.json')).map(([, v]) => JSON.parse(String(v)));
+
+  try {
+    // (a) Scribe v3 as the main service: the ordinary request with model_id scribe_v3 + digits
+    modes = {}; calls = []; objs.clear();
+    let r = await worker.default.fetch(mkUp({ primary: 'scribe_v3', backup: 'none' }), env66, ctx);
+    let body = await r.json();
+    await settle();
+    check('s66a: a Scribe v3 take answers 200 from ONE ElevenLabs call', r.status === 200 && elCalls().length === 1 && calls.length === 1, r.status + '/' + calls.length);
+    let f = elCalls()[0].form;
+    check('s66a: model_id is scribe_v3 (exactly one)', f.get('model_id') === 'scribe_v3' && f.getAll('model_id').length === 1, f.getAll('model_id').join(','));
+    check('s66a: English, temperature 0, single speaker, word timestamps, no_verbatim, no audio events',
+      f.get('language_code') === 'en' && f.get('temperature') === '0' && f.get('diarize') === 'false' && f.get('num_speakers') === '1' &&
+      f.get('timestamps_granularity') === 'word' && f.get('no_verbatim') === 'true' && f.get('tag_audio_events') === 'false' && f.get('file_format') === 'other',
+      [...f.keys()].join(','));
+    check('s66a: numbers_format=digits (v3 only)', f.get('numbers_format') === 'digits' && f.getAll('numbers_format').length === 1, f.get('numbers_format'));
+    check('s66a: no secondary languages, no transcript edit, no entity detection',
+      !f.has('secondary_language_codes') && !f.has('transcript_edit') && !f.has('entity_detection') && !f.has('additional_formats'), [...f.keys()].join(','));
+    check('s66a: the keyterms ride along', f.getAll('keyterms').join('|') === 'melena|spondylodiscitis', f.getAll('keyterms').join('|'));
+    check('s66a: the master key in the header, the access code never upstream',
+      elCalls()[0].headers['xi-api-key'] === 'srv-key' && !f.has('passphrase'), elCalls()[0].headers['xi-api-key']);
+    check('s66a: the answer says Scribe v3 wrote it (the raw text, period and all)', body.stt_provider === 'scribe_v3' && body.text === 'Urinary tract infection.' && !body.stt_fallback, JSON.stringify(body));
+    let saved = savedJson();
+    check('s66a: the saved take names the model scribe_v3 and the keyterms it got',
+      saved.length === 1 && saved[0].model === 'scribe_v3' && saved[0].provider === 'scribe_v3' && saved[0].primary === 'scribe_v3' &&
+      saved[0].keyterms.join('|') === 'melena|spondylodiscitis' && saved[0].text === 'Urinary tract infection.' && !('stt_provider' in saved[0].answer),
+      JSON.stringify(saved[0] && { model: saved[0].model, provider: saved[0].provider, keyterms: saved[0].keyterms, text: saved[0].text }));
+
+    // (b) v2 Medical's request is unchanged: its own model, no numbers_format
+    modes = {}; calls = []; objs.clear();
+    r = await worker.default.fetch(mkUp({ backup: 'none' }), env66, ctx);
+    body = await r.json();
+    await settle();
+    f = elCalls()[0].form;
+    check('s66b: a v2 Medical take keeps scribe_v2_medical and sends NO numbers_format',
+      f.get('model_id') === 'scribe_v2_medical' && !f.has('numbers_format') && !body.stt_provider, f.get('model_id') + '/' + f.get('numbers_format'));
+    check('s66b: ...and is saved under scribe_v2_medical', savedJson()[0] && savedJson()[0].model === 'scribe_v2_medical', JSON.stringify(savedJson()[0] && savedJson()[0].model));
+
+    // (c) v3 stalls: Scribe v2 Medical (the backup) gets the same audio and wins
+    modes = { scribe_v3: 'hang' }; calls = []; objs.clear();
+    r = await worker.default.fetch(mkUp({ primary: 'scribe_v3', backup: 'elevenlabs', diarize: true }), env66, ctx);
+    body = await r.json();
+    await settle();
+    const [c1, c2] = elCalls();
+    check('s66c: a stalled v3 is backed up by v2 Medical (two ElevenLabs calls, v3 first)',
+      elCalls().length === 2 && c1.form.get('model_id') === 'scribe_v3' && c2.form.get('model_id') === 'scribe_v2_medical', elCalls().map((c) => c.form.get('model_id')).join(','));
+    check('s66c: ...with the same audio, byte for byte',
+      Buffer.from(await c1.form.get('file').arrayBuffer()).equals(Buffer.from(await c2.form.get('file').arrayBuffer())), '');
+    check('s66c: ...the backup asks v2 Medical in its own shape (no numbers_format, diarize kept)',
+      !c2.form.has('numbers_format') && c2.form.get('diarize') === 'true' && !c2.form.has('num_speakers'), [...c2.form.keys()].join(','));
+    check('s66c: the answer names v2 Medical as the backup and why', body.stt_provider === 'elevenlabs' && /^Scribe v3 had not answered after/.test(body.stt_fallback || '') && body.text === 'Urinary tract infection', JSON.stringify(body));
+    check('s66c: the stalled v3 request is abandoned', c1.aborted === true, c1.aborted);
+    saved = savedJson();
+    check('s66c: the saved take names the backup model', saved[0] && saved[0].primary === 'scribe_v3' && saved[0].provider === 'elevenlabs' && saved[0].model === 'scribe_v2_medical' && saved[0].fallback === true,
+      JSON.stringify(saved[0] && { primary: saved[0].primary, provider: saved[0].provider, model: saved[0].model }));
+
+    // (d) v2 Medical fails: Scribe v3 as ITS backup carries the take
+    modes = { scribe_v2_medical: 'status' }; calls = []; objs.clear();
+    r = await worker.default.fetch(mkUp({ backup: 'scribe_v3' }), env66, ctx);
+    body = await r.json();
+    await settle();
+    check('s66d: Scribe v3 can back up v2 Medical', r.status === 200 && body.stt_provider === 'scribe_v3' && /^ElevenLabs returned an error/.test(body.stt_fallback || '') &&
+      elCalls().map((c) => c.form.get('model_id')).join(',') === 'scribe_v2_medical,scribe_v3', JSON.stringify(body));
+
+    // (e) Both fail: one loud failure naming both
+    modes = { scribe_v3: 'status', scribe_v2_medical: 'status' }; calls = []; objs.clear();
+    r = await worker.default.fetch(mkUp({ primary: 'scribe_v3', backup: 'elevenlabs' }), env66, ctx);
+    body = await r.json();
+    await settle();
+    check('s66e: both ElevenLabs models failing is one failure naming both', r.status === 500 && /^Scribe v3 HTTP 500.*the ElevenLabs fallback failed too/.test(body.error || ''), r.status + ' ' + JSON.stringify(body));
+
+    // (f) A BYO ElevenLabs key can use Scribe v3 (its own key), never the owner's backup accounts, never saved
+    modes = {}; calls = []; objs.clear();
+    r = await worker.default.fetch(mkUp({ byo: true, primary: 'scribe_v3' }), env66, ctx);
+    body = await r.json();
+    await settle();
+    check('s66f: a BYO key gets Scribe v3 on its own key',
+      r.status === 200 && body.stt_provider === 'scribe_v3' && !body.stt_note && elCalls().length === 1 &&
+      elCalls()[0].form.get('model_id') === 'scribe_v3' && elCalls()[0].headers['xi-api-key'] === 'byo-key', JSON.stringify(body));
+    check('s66f: ...with no backup on the owner\'s accounts, and nothing saved', calls.length === 1 && objs.size === 0, calls.length + '/' + objs.size);
+
+    // (g) An unknown model name is never sent: v2 Medical
+    modes = {}; calls = []; objs.clear();
+    r = await worker.default.fetch(mkUp({ primary: 'scribe_v9', backup: 'none' }), env66, ctx);
+    await r.json();
+    await settle();
+    check('s66g: an unknown service falls back to v2 Medical', elCalls()[0] && elCalls()[0].form.get('model_id') === 'scribe_v2_medical' && !elCalls()[0].form.has('numbers_format'),
+      elCalls()[0] && elCalls()[0].form.get('model_id'));
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+
+  // ── the client ──
+  const html66 = await (await worker.default.fetch(new Request('https://dictation.test/'),
+    { ELEVENLABS_API_KEY: 'k', APP_PASSPHRASE: 'sesame', MISTRAL_API_KEY: 'mi' })).text();
+  const store = {};
+  const mk66 = (answer) => {
+    let w;
+    const sent = [];
+    const dom = new JSDOM(html66, {
+      runScripts: 'dangerously', url: 'https://dictation.test/',
+      beforeParse(win) {
+        w = win;
+        win.isSecureContext = true;
+        win.navigator.clipboard = { writeText: (t) => { win._clip = t; return Promise.resolve(); } };
+        win.URL.createObjectURL = () => 'blob:mock'; win.URL.revokeObjectURL = () => {};
+        win.AudioContext = MockAudioCtx;
+        win.navigator.mediaDevices = { getUserMedia: () => Promise.resolve(mockStream), addEventListener() {} };
+        win.MediaRecorder = class {
+          constructor() { this.state = 'inactive'; }
+          static isTypeSupported() { return false; }
+          start() { this.state = 'recording'; }
+          stop() { if (this.state === 'inactive') return; this.state = 'inactive'; if (this.ondataavailable) this.ondataavailable({ data: new win.Blob([new Uint8Array(4096)], { type: 'audio/webm' }) }); if (this.onstop) this.onstop(); }
+        };
+        win.fetch = (url, init) => {
+          const fd = init && init.body && init.body.get ? init.body : null;
+          if (fd) sent.push({ url: String(url), primary: fd.get('stt_primary'), backup: fd.get('stt_backup') });
+          return new Promise((res) => setTimeout(() => res({
+            ok: true, status: 200, headers: { get: () => null },
+            text: () => Promise.resolve(JSON.stringify(answer())),
+          }), 20));
+        };
+        for (const k of Object.keys(store)) win.localStorage.setItem(k, store[k]);
+        if (!store.scribe_v2_settings_v9) win.localStorage.setItem('scribe_v2_settings_v9', JSON.stringify({ saveApiKey: true, micGranted: true }));
+        win.localStorage.setItem('scribe_v2_passphrase_v9', 'sesame');
+      },
+    });
+    return { dom, win: () => w, doc: dom.window.document, sent };
+  };
+  const take66 = async (d) => {
+    micRms = 0.05;
+    d.doc.getElementById('recordBtn').click();
+    await sleep(160);
+    d.doc.getElementById('recordBtn').click();
+    await sleep(600);
+  };
+  const opt = (d, sel, v) => [...d.doc.getElementById(sel).options].find((o) => o.value === v);
+
+  let reply = () => ({ text: 'Ordinary note' });
+  const A = mk66(() => reply());
+  await sleep(200);
+  check('s66h: Scribe v3 is offered as the main service and as a backup, never greyed out',
+    opt(A, 'sttPrimary', 'scribe_v3') && opt(A, 'sttBackup', 'scribe_v3') && !opt(A, 'sttPrimary', 'scribe_v3').disabled && !opt(A, 'sttBackup', 'scribe_v3').disabled &&
+    opt(A, 'sttPrimary', 'scribe_v3').textContent === 'ElevenLabs Scribe v3' && opt(A, 'sttBackup', 'scribe_v3').textContent === 'ElevenLabs Scribe v3',
+    opt(A, 'sttPrimary', 'scribe_v3') && opt(A, 'sttPrimary', 'scribe_v3').textContent);
+  check('s66h: the backup list names v2 Medical in full beside it', opt(A, 'sttBackup', 'elevenlabs').textContent === 'ElevenLabs Scribe v2 Medical', opt(A, 'sttBackup', 'elevenlabs').textContent);
+  check('s66h: v2 Medical stays the default', A.doc.getElementById('sttPrimary').value === 'elevenlabs' && A.doc.getElementById('sttBackup').value === 'mistral',
+    A.doc.getElementById('sttPrimary').value + '/' + A.doc.getElementById('sttBackup').value);
+
+  const selP = A.doc.getElementById('sttPrimary');
+  selP.value = 'scribe_v3';
+  selP.dispatchEvent(new (A.win().Event)('change'));
+  check('s66i: choosing Scribe v3 keeps the Mistral backup and says so',
+    A.doc.getElementById('sttBackup').value === 'mistral' &&
+    /Transcription service: ElevenLabs Scribe v3, backed up by Mistral\./.test(A.doc.getElementById('status').textContent), A.doc.getElementById('status').textContent);
+  const hint = A.doc.getElementById('sttHint').textContent;
+  check('s66i: the hint says v3 starts at the release, writes digits and loses its final full stop',
+    /Only Scribe v2 Medical uploads while you dictate, so Scribe v3 starts when you let go/.test(hint) && /digits/.test(hint) && /full stop/.test(hint), hint);
+
+  reply = () => ({ text: 'Urinary tract infection.', words: [], stt_provider: 'scribe_v3' });
+  await take66(A);
+  check('s66j: the take asks for Scribe v3, backed up by Mistral', A.sent.length === 1 && A.sent[0].primary === 'scribe_v3' && A.sent[0].backup === 'mistral', JSON.stringify(A.sent));
+  const st = A.doc.getElementById('status');
+  check('s66j: a v3 take says so, as a clean success', /Transcribed by ElevenLabs Scribe v3\./.test(st.textContent) && st.className.includes('ok') && st.textContent.includes('Done!'), st.className + ' | ' + st.textContent);
+  check('s66j: the final full stop is dropped from what is copied', A.win()._clip === 'Urinary tract infection ', JSON.stringify(A.win()._clip));
+  const hist = JSON.parse(A.win().localStorage.getItem('scribe_v2_transcripts_v9') || '[]');
+  check('s66j: the note is saved without it, tagged scribe_v3', hist[0] && hist[0].text.trim() === 'Urinary tract infection' && hist[0].stt === 'scribe_v3', JSON.stringify(hist[0]));
+  const metaText = [...A.doc.querySelectorAll('#deskNotes .bnote-time')].map((m) => m.textContent).join(' | ');
+  check('s66j: the note card shows "via Scribe v3"', metaText.includes('via Scribe v3'), metaText);
+  const ring = JSON.parse(A.win().localStorage.getItem('scribe_v2_timing_v9') || '[]');
+  check('s66j: the timing log names Scribe v3 and why it did not stream',
+    ring[0] && ring[0].primary === 'scribe_v3' && ring[0].provider === 'scribe_v3' && ring[0].fallback === false && /streams only to Scribe v2 Medical/.test(ring[0].pathNote || ''), JSON.stringify(ring[0]));
+
+  // What the trim leaves alone
+  const clipAfter = async (text, provider, extra) => {
+    reply = () => Object.assign({ text, words: [] }, provider ? { stt_provider: provider } : {}, extra || {});
+    await take66(A);
+    return A.win()._clip;
+  };
+  check('s66k: an abbreviation keeps its period', await clipAfter('Pain began at 3:00 a.m.', 'scribe_v3') === 'Pain began at 3:00 a.m. ', JSON.stringify(A.win()._clip));
+  check('s66k: a question mark stays', await clipAfter('Any chest pain?', 'scribe_v3') === 'Any chest pain? ', JSON.stringify(A.win()._clip));
+  check('s66k: only the LAST full stop goes', await clipAfter('Cough for 2 weeks. No fever.', 'scribe_v3') === 'Cough for 2 weeks. No fever ', JSON.stringify(A.win()._clip));
+  check('s66k: a v2 Medical take (the backup) keeps its period',
+    await clipAfter('Ends with a period.', 'elevenlabs', { stt_fallback: 'Scribe v3 had not answered after 4 s' }) === 'Ends with a period. ' &&
+    /Transcribed by ElevenLabs — Scribe v3 had not answered after 4 s\./.test(st.textContent), JSON.stringify(A.win()._clip) + ' | ' + st.textContent);
+
+  // The speaker filter's rebuilt text loses the final full stop too
+  reply = () => ({
+    text: 'Patient has urinary infection. Hello.', stt_provider: 'scribe_v3',
+    words: [
+      { text: 'Patient', start: 0.0, end: 0.3, type: 'word', speaker_id: 'speaker_0' },
+      { text: 'has', start: 0.3, end: 0.5, type: 'word', speaker_id: 'speaker_0' },
+      { text: 'urinary', start: 0.5, end: 0.8, type: 'word', speaker_id: 'speaker_0' },
+      { text: 'infection.', start: 0.8, end: 1.1, type: 'word', speaker_id: 'speaker_0' },
+      { text: 'Hello.', start: 1.2, end: 1.4, type: 'word', speaker_id: 'speaker_1' },
+    ],
+  });
+  await take66(A);
+  check('s66l: a filtered v3 take is copied without the other voice and without the final full stop', A.win()._clip === 'Patient has urinary infection ', JSON.stringify(A.win()._clip));
+
+  // Persisted per device
+  check('s66m: the choice is saved', JSON.parse(A.win().localStorage.getItem('scribe_v2_settings_v9')).sttPrimary === 'scribe_v3', A.win().localStorage.getItem('scribe_v2_settings_v9'));
+  Object.assign(store, { scribe_v2_settings_v9: A.win().localStorage.getItem('scribe_v2_settings_v9') });
+  A.dom.window.close();
+  reply = () => ({ text: 'Reloaded.', words: [], stt_provider: 'scribe_v3' });
+  const B = mk66(() => reply());
+  await sleep(200);
+  check('s66m: ...and survives a reload', B.doc.getElementById('sttPrimary').value === 'scribe_v3', B.doc.getElementById('sttPrimary').value);
+  await take66(B);
+  check('s66m: ...and rides the next take', B.sent[0] && B.sent[0].primary === 'scribe_v3', JSON.stringify(B.sent));
+  B.dom.window.close();
+}
+
 console.log(failures === 0 ? 'ALL SCENARIOS PASSED' : failures + ' FAILURES');
 process.exit(failures ? 1 : 0);

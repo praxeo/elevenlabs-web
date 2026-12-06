@@ -416,6 +416,14 @@ export default {
 // no_verbatim note still says "only scribe_v2"; the 2026-09-11 changelog
 // confirms Medical supports it.)
 const STT_MODEL_ID = "scribe_v2_medical";
+// Scribe v3 (2026-12-06): ElevenLabs' newer general model, offered as its own
+// service ("scribe_v3") beside Scribe v2 Medical, never the default. Same
+// endpoint, request and price; v3 adds numbers_format, and it is asked for
+// digits ("2 weeks", "9-year-old"), as a chart writes them. On the owner's 232
+// saved takes it was better on short isolated terms (melena, bronchiolitis,
+// MVC) and worse on some long-take medical terms (spondylodiscitis, pleuritic,
+// "status post"), so it is a choice for the clinician to try.
+const STT_V3_MODEL_ID = "scribe_v3";
 const ELEVENLABS_STT_URL = "https://api.elevenlabs.io/v1/speech-to-text";
 const STT_MIN_AUDIO_BYTES = 1024;
 const STT_MAX_AUDIO_BYTES = 25 * 1024 * 1024;
@@ -424,7 +432,7 @@ const STT_MAX_AUDIO_BYTES = 25 * 1024 * 1024;
 // the batch proxy has always sent them (there they follow the file part; in a
 // streamed upload they precede it, because the audio has to be the last part).
 // get(name) returns the client's value for a field, or null.
-function sttUpstreamFields(get) {
+function sttUpstreamFields(get, model) {
   const fields = [
     ["file_format", String(get("file_format") || "other")],
     ["language_code", "en"],
@@ -451,6 +459,8 @@ function sttUpstreamFields(get) {
 
   fields.push(["no_verbatim", String(get("no_verbatim") !== "false")]);
   fields.push(["tag_audio_events", String(get("tag_audio_events") === "true")]);
+  // Scribe v3 only (v2 Medical has no such field): numbers as numerals.
+  if (model === STT_V3_MODEL_ID) fields.push(["numbers_format", "digits"]);
 
   let keyterms = [];
   try {
@@ -810,8 +820,11 @@ function streamFrameReader(body) {
 //     fetch the transcript. Its file and job are always DELETED afterwards
 //     (waitUntil), including a job abandoned because the other service won.
 //   - Both failing is still one loud failure, naming both.
-const STT_SERVICES = ["elevenlabs", "soniox", "openai", "mistral"];
-const STT_SERVICE_NAMES = { elevenlabs: "ElevenLabs", soniox: "Soniox", openai: "OpenAI", mistral: "Mistral" };
+// scribe_v3 is ElevenLabs too (same key, same request; see STT_V3_MODEL_ID),
+// but a service of its own, so it can be the main service with Scribe v2
+// Medical as its backup, and every label names the model that wrote a note.
+const STT_SERVICES = ["elevenlabs", "scribe_v3", "soniox", "openai", "mistral"];
+const STT_SERVICE_NAMES = { elevenlabs: "ElevenLabs", scribe_v3: "Scribe v3", soniox: "Soniox", openai: "OpenAI", mistral: "Mistral" };
 // The backup when the client names none: the first of these this deployment
 // has a key for (Mistral replaced Soniox as the default on 2026-09-29).
 const STT_DEFAULT_BACKUPS = ["mistral", "soniox", "openai"];
@@ -837,7 +850,7 @@ const MISTRAL_BIAS_MAX_TERMS = 100;
 // The wait for the main service before the backup is asked too. ElevenLabs is
 // measured (0.3–0.8 s, worst seen ~2 s); Soniox's async jobs, OpenAI and
 // Mistral are not measured here yet, so they get more room.
-const FALLBACK_AFTER_MS = { elevenlabs: 4000, openai: 6000, mistral: 6000, soniox: 8000 };
+const FALLBACK_AFTER_MS = { elevenlabs: 4000, scribe_v3: 4000, openai: 6000, mistral: 6000, soniox: 8000 };
 const FALLBACK_AFTER_PER_AUDIO_S_MS = 40;   // ...longer for a long take (ElevenLabs needs ~1.1 s per minute)
 const FALLBACK_AFTER_MAX_MS = 20000;
 const SONIOX_POLL_MS = [150, 250, 350, 500, 700, 900, 1000]; // then every 1000 ms
@@ -851,6 +864,7 @@ const JSON_CT = "application/json; charset=utf-8";
 function sttServicesAvailable(env, sharedKey) {
   return {
     elevenlabs: true,
+    scribe_v3: true, // the ElevenLabs key (shared or BYO), like Scribe v2 Medical
     soniox: Boolean(sharedKey && env && env.SONIOX_API_KEY),
     openai: Boolean(sharedKey && env && env.OPENAI_API_KEY),
     mistral: Boolean(sharedKey && env && env.MISTRAL_API_KEY),
@@ -938,11 +952,13 @@ function startSttJob(name, o) {
   if (name === "soniox") return startSonioxJob(o.env, o.ctx, o.file, o.fileName, o.get);
   if (name === "openai") return startOpenAiJob(o.env, o.file, o.fileName);
   if (name === "mistral") return startMistralJob(o.env, o.file, o.fileName, o.get);
-  // ElevenLabs: the ordinary request, fields in the order it has always had.
+  // ElevenLabs (Scribe v2 Medical, or Scribe v3): the ordinary request, fields
+  // in the order it has always had.
+  const model = name === "scribe_v3" ? STT_V3_MODEL_ID : STT_MODEL_ID;
   const form = new FormData();
-  form.append("model_id", STT_MODEL_ID);
+  form.append("model_id", model);
   form.append("file", o.file, o.fileName);
-  for (const [n, v] of sttUpstreamFields(o.get)) form.append(n, v);
+  for (const [n, v] of sttUpstreamFields(o.get, model)) form.append(n, v);
   const ctrl = new AbortController();
   return jobFromFetch(fetch(ELEVENLABS_STT_URL, {
     method: "POST",
@@ -1097,7 +1113,7 @@ function sttResponse(out, before, tBase, after) {
 //     never when the device's switch is off (save_take=0).
 //   - Never the access code, a key or a request header: only the fields below.
 // This is PHI (patients' voices and note text), kept until deleted.
-const STT_MODELS = { elevenlabs: STT_MODEL_ID, soniox: SONIOX_MODEL, openai: OPENAI_STT_MODEL, mistral: MISTRAL_STT_MODEL };
+const STT_MODELS = { elevenlabs: STT_MODEL_ID, scribe_v3: STT_V3_MODEL_ID, soniox: SONIOX_MODEL, openai: OPENAI_STT_MODEL, mistral: MISTRAL_STT_MODEL };
 
 function shouldArchive(env, sharedKey, get) {
   return Boolean(env && env.TAKES && typeof env.TAKES.put === "function" && sharedKey && get("save_take") !== "0");
@@ -1122,8 +1138,8 @@ function audioContainerOf(bytes, declared) {
   return { ext: audioExtOf(d), type: d || "audio/webm" };
 }
 
-// The keyterms a service was actually sent for this take: ElevenLabs gets the
-// whole list, Soniox what fits its context, Mistral the first 100, OpenAI none.
+// The keyterms a service was actually sent for this take: ElevenLabs (either
+// model) gets the whole list, Soniox what fits its context, Mistral the first 100, OpenAI none.
 function keytermsSentTo(service, get) {
   try {
     if (service === "openai") return [];
@@ -2394,6 +2410,7 @@ const INDEX_HTML = `<!doctype html>
           <label for="sttPrimary">Transcription service</label>
           <select id="sttPrimary">
             <option value="elevenlabs" selected>ElevenLabs Scribe v2 Medical</option>
+            <option value="scribe_v3">ElevenLabs Scribe v3</option>
             <option value="soniox">Soniox (stt-async-v5)</option>
             <option value="openai">OpenAI gpt-transcribe</option>
             <option value="mistral">Mistral Voxtral Small Transcribe 3</option>
@@ -2441,7 +2458,8 @@ right lower quadrant"></textarea>
             <option value="mistral" selected>Mistral Voxtral</option>
             <option value="soniox">Soniox</option>
             <option value="openai">OpenAI gpt-transcribe</option>
-            <option value="elevenlabs">ElevenLabs</option>
+            <option value="elevenlabs">ElevenLabs Scribe v2 Medical</option>
+            <option value="scribe_v3">ElevenLabs Scribe v3</option>
             <option value="none">None</option>
           </select>
           <div class="hint" id="sttHint"></div>
@@ -2659,8 +2677,8 @@ right lower quadrant"></textarea>
   // Which transcription services this server has a key for (injected at serve
   // time; ElevenLabs is always there). Booleans only.
   const STT_AVAILABLE    = (__STT_AVAILABLE__);
-  const STT_NAMES        = { elevenlabs: "ElevenLabs", soniox: "Soniox", openai: "OpenAI", mistral: "Mistral" };
-  const STT_LONG_NAMES   = { elevenlabs: "ElevenLabs Scribe v2 Medical", soniox: "Soniox (stt-async-v5)", openai: "OpenAI gpt-transcribe", mistral: "Mistral Voxtral Small Transcribe 3" };
+  const STT_NAMES        = { elevenlabs: "ElevenLabs", scribe_v3: "Scribe v3", soniox: "Soniox", openai: "OpenAI", mistral: "Mistral" };
+  const STT_LONG_NAMES   = { elevenlabs: "ElevenLabs Scribe v2 Medical", scribe_v3: "ElevenLabs Scribe v3", soniox: "Soniox (stt-async-v5)", openai: "OpenAI gpt-transcribe", mistral: "Mistral Voxtral Small Transcribe 3" };
   // Deployer-curated keyterm lists (pre-sanitized), injected at serve time.
   const KEYTERM_PRESETS  = (__KEYTERM_PRESETS__);
 
@@ -3332,6 +3350,22 @@ right lower quadrant"></textarea>
   function warnBeep()  { beep(520, 140, 0); beep(520, 140, 0.20); haptic([90, 90, 90]); }
 
   /* ───── Text processing ───── */
+  // Scribe v3 ends nearly every take with a full stop (220 of the owner's 227
+  // saved takes; Scribe v2 Medical 5), so a dictated diagnosis would paste into
+  // Cerner as "Urinary tract infection." and an added take would break the
+  // sentence it joins. Drop that ONE final period, so a v3 note pastes in the
+  // shape v2 Medical's do. Never a "?" or "!", and never the period of an
+  // abbreviation ("3:00 a.m.", "e.g."): there the last word holds another one.
+  function trimFinalPeriod(text) {
+    var t = String(text || "");
+    var m = /\\.(\\s*)$/.exec(t);
+    if (!m) return t;
+    var body = t.slice(0, m.index);
+    var lastWord = body.split(/\\s+/).pop() || "";
+    if (lastWord.indexOf(".") >= 0) return t;
+    return body + m[1];
+  }
+
   function cleanTranscript(raw) {
     // Newline-strip, ellipsis-strip, and trailing-space were once toggles but
     // are now always on (the only sane defaults for paste-into-Cerner) — the
@@ -3736,11 +3770,11 @@ right lower quadrant"></textarea>
       if (typeof s.diarize       === "boolean") diarizeEl.checked       = s.diarize; // default stays ON (checked in HTML) when unset
       if (typeof s.startBeep     === "boolean") startBeepEl.checked     = s.startBeep;
       if (s.micGain   !== undefined) micGainEl.value   = s.micGain;
-      if (sttPrimaryEl && (s.sttPrimary === "elevenlabs" || s.sttPrimary === "soniox" || s.sttPrimary === "openai" || s.sttPrimary === "mistral")) {
+      if (sttPrimaryEl && (s.sttPrimary === "elevenlabs" || s.sttPrimary === "scribe_v3" || s.sttPrimary === "soniox" || s.sttPrimary === "openai" || s.sttPrimary === "mistral")) {
         sttPrimaryEl.value = s.sttPrimary;
       }
       if (s.sttBackupSet === true) sttBackupSet = true;
-      if (sttBackupEl && (s.sttBackup === "elevenlabs" || s.sttBackup === "soniox" || s.sttBackup === "openai" || s.sttBackup === "mistral" || s.sttBackup === "none")) {
+      if (sttBackupEl && (s.sttBackup === "elevenlabs" || s.sttBackup === "scribe_v3" || s.sttBackup === "soniox" || s.sttBackup === "openai" || s.sttBackup === "mistral" || s.sttBackup === "none")) {
         // Soniox was the default backup behind ElevenLabs until Mistral took
         // over (2026-09-29): a saved "soniox" nobody picked by hand is that old
         // default, so it gives way to the new one. A hand-picked backup stays.
@@ -3873,7 +3907,7 @@ right lower quadrant"></textarea>
       // desktop — the list tracks whether it got there ("Not sent" until a
       // listener acks a delivery that carried it, which stamps sentAt).
       if (meta.sendable) entry.sendable = true;
-      if (meta.stt === "soniox" || meta.stt === "openai" || meta.stt === "mistral") entry.stt = meta.stt; // transcribed by another service, not ElevenLabs
+      if (meta.stt === "soniox" || meta.stt === "openai" || meta.stt === "mistral" || meta.stt === "scribe_v3") entry.stt = meta.stt; // transcribed by another service, not ElevenLabs
     }
     items.unshift(entry);
     setHistory(items);
@@ -4790,7 +4824,7 @@ right lower quadrant"></textarea>
     r.spk = prim;
     if (prim.removedWords > 0 && prim.text.trim()) {
       r.unfilteredText = r.text;
-      r.text = prim.text;
+      r.text = r.provider === "scribe_v3" ? trimFinalPeriod(prim.text) : prim.text;
       r.removedWords = prim.removedWords;
       r.removedShare = prim.totalWords ? prim.removedWords / prim.totalWords : 0;
       r.spkDegraded = r.removedShare >= DIARIZE_WARN_SHARE || prim.by !== "level";
@@ -4811,7 +4845,8 @@ right lower quadrant"></textarea>
   // Which service transcribes this device's takes, and which backs it up when
   // the main one errors or stalls (Options). A service the server has no key
   // for is greyed out and never sent; the Worker enforces the same rules.
-  function sttUsable(p) { return p === "elevenlabs" || Boolean(STT_AVAILABLE && STT_AVAILABLE[p]); }
+  // Scribe v3 runs on the ElevenLabs key, so it is always usable, like v2 Medical.
+  function sttUsable(p) { return p === "elevenlabs" || p === "scribe_v3" || Boolean(STT_AVAILABLE && STT_AVAILABLE[p]); }
   function sttPrimary() {
     var p = sttPrimaryEl ? sttPrimaryEl.value : "elevenlabs";
     return sttUsable(p) ? p : "elevenlabs";
@@ -4855,7 +4890,7 @@ right lower quadrant"></textarea>
         if (!sel) return;
         for (var i = 0; i < sel.options.length; i++) {
           var o = sel.options[i];
-          if (o.value === "none" || o.value === "elevenlabs") continue;
+          if (o.value === "none" || o.value === "elevenlabs" || o.value === "scribe_v3") continue;
           var ok = sttUsable(o.value);
           o.disabled = !ok;
           var label = (sel === sttPrimaryEl || o.value === "openai") ? STT_LONG_NAMES[o.value]
@@ -4868,8 +4903,9 @@ right lower quadrant"></textarea>
         var msg = SHARED_MODE
           ? "Now: " + STT_LONG_NAMES[p] + (b === "none" ? ", with no backup." : ", backed up by " + sttName(b) + ".") +
             " The backup gets the same recording when the main service errors or stalls."
-          : "With your own ElevenLabs key only ElevenLabs is available; the other services need the shared access code.";
-        if (p !== "elevenlabs") msg += " Only ElevenLabs uploads while you dictate, so " + sttName(p) + " starts when you let go.";
+          : "With your own ElevenLabs key only ElevenLabs (Scribe v2 Medical or Scribe v3) is available; the other services need the shared access code.";
+        if (p !== "elevenlabs") msg += " Only " + (p === "scribe_v3" ? "Scribe v2 Medical" : "ElevenLabs") + " uploads while you dictate, so " + sttName(p) + " starts when you let go.";
+        if (p === "scribe_v3" || b === "scribe_v3") msg += " Scribe v3 writes numbers as digits (2 weeks, 9-year-old) and spells out units (40 milligrams); the full stop it puts at the end of a take is dropped.";
         if (p === "openai" || b === "openai") msg += " OpenAI returns text only: its takes get no speaker filter, no incomplete-transcript check and no keyterms.";
         if (p === "mistral" || b === "mistral") msg += " Mistral gets your keyterms (the first 100: your own terms, then the checked lists) but returns text only: its takes get no speaker filter and no incomplete-transcript check.";
         sttHintEl.textContent = msg;
@@ -4996,8 +5032,10 @@ right lower quadrant"></textarea>
     // Which service wrote it: the main one, or the backup the Worker asked
     // because the main one errored or stalled (stt_fallback says why). Every
     // service answers in ElevenLabs' shape.
-    var provider = (data.stt_provider === "soniox" || data.stt_provider === "openai" || data.stt_provider === "mistral" || data.stt_provider === "elevenlabs")
+    var provider = (data.stt_provider === "soniox" || data.stt_provider === "openai" || data.stt_provider === "mistral" ||
+                    data.stt_provider === "scribe_v3" || data.stt_provider === "elevenlabs")
       ? data.stt_provider : "elevenlabs";
+    if (provider === "scribe_v3") text = trimFinalPeriod(text);
     var fallbackReason = data.stt_fallback ? String(data.stt_fallback).slice(0, 160) : "";
     var sttNote = data.stt_note ? String(data.stt_note).slice(0, 200) : "";
     try { if (takeTimings && !bg) { takeTimings.provider = provider; takeTimings.fallback = Boolean(fallbackReason); } } catch (e) {}
@@ -5470,7 +5508,7 @@ right lower quadrant"></textarea>
   // an ordinary upload may (hotkey.ahk's CLIP_TIMEOUT covers that cap).
   async function transcribeTake(st, blob, blobChunks, fileName, deadlineMs, recMs) {
     if (!st) {
-      noteTakePath("batch", sttPrimary() !== "elevenlabs" ? "main service " + sttName(sttPrimary()) + " (streams only to ElevenLabs)"
+      noteTakePath("batch", sttPrimary() !== "elevenlabs" ? "main service " + sttName(sttPrimary()) + (sttPrimary() === "scribe_v3" ? " (streams only to Scribe v2 Medical)" : " (streams only to ElevenLabs)")
         : (streamOffReason ? "streaming off until reload: " + streamOffReason : ""));
       return batchTranscribe(blob, fileName, deadlineMs, undefined, recMs);
     }

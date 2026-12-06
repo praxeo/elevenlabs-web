@@ -3114,8 +3114,11 @@ right lower quadrant"></textarea>
   // [ACCURACY] Capture tail: keep recording this long past the PTT release so
   // a fast let-go cannot truncate the last syllable. (Until 2026-11-21 a
   // 120 ms gate look-ahead added to it; with no gate there is nothing to look
-  // ahead of, and every take lands that much sooner.)
-  const RELEASE_TAIL_MS = 80;
+  // ahead of.) 250 ms since 2026-12-06 (it was 80): the owner's saved takes
+  // showed short dictations whose last word came back wrong or missing, and
+  // a let-go on the last syllable is the common way to clip one. Each take
+  // lands ~0.17 s later than with 80 ms.
+  const RELEASE_TAIL_MS = 250;
   const HOTKEY_TAP_MS      = 400;   // press shorter than this = tap (toggle); longer = hold (PTT)
   const CTX_INTERRUPT_GRACE_MS = 400; // an AudioContext must stay non-"running" THIS long mid-dictation before alarming — iOS fires spurious interrupted->running blips that drop no audio; only a sustained interruption (which freezes the analyser + loses speech) is real
 
@@ -7182,7 +7185,10 @@ right lower quadrant"></textarea>
     // to its RELEASE: a click whose mic took a second to start is still a click.
     const pressEnd = pressEndedAt || recEndedAt;
     const pressMs = (pressEnd && pressStartedAt) ? Math.max(0, pressEnd - pressStartedAt) : recMs;
-    const quietTap = !unexpected && !micAlarmFired && recMs > 0 && recMs < QUIET_TAP_MS &&
+    // The recording runs the capture tail past the release, so it is judged
+    // without it: a 0.8 s click must not turn into a failed dictation because
+    // the recorder kept listening for 250 ms after the let-go.
+    const quietTap = !unexpected && !micAlarmFired && recMs > 0 && recMs < QUIET_TAP_MS + captureTailMs() &&
                      pressMs < QUIET_TAP_MS && !(noSignal && bigButtonActive());
 
     // A take that short which held only silence (the desktop mic delivered

@@ -478,6 +478,17 @@ console.log('--- scenario 60: a short take that heard nothing ends quietly ---')
   check('s60c: a short take whose upload failed is LOUD', statusCls().includes('err') && /FAILED/.test(status()), status());
   check('s60c: ...with the fail beep', failBeep60(), vibes60.join(' '));
   check('s60c: ...and FAILED in the title', doc.title.includes('FAILED') && !doc.title.includes('Too short'), doc.title);
+
+  // 60d (2026-12-06): the capture tail is 250 ms, so a 0.8 s click RECORDS
+  // just over a second. It is still a click: the recording is judged without
+  // the tail, and the press (under a second) decides.
+  fetchQueue.push({ status: 200, body: { text: '' } });
+  doc.getElementById('recordBtn').click();
+  await sleep(800);
+  doc.getElementById('recordBtn').click();
+  await sleep(600);
+  check('s60d: a 0.8 s click (recording just over a second with the 250 ms tail) still ends quietly',
+    /Too short/.test(status()) && !statusCls().includes('err'), status() + ' / ' + statusCls());
   delete w.navigator.vibrate;
   micRms = 0.05;
 }
@@ -590,7 +601,7 @@ fetchQueue.push({ delayMs: 800, status: 200, body: { text: 'Slow upload note.' }
 doc.getElementById('recordBtn').click();
 await sleep(120);
 doc.getElementById('recordBtn').click(); // stop -> capture tail drains, then the slow upload starts
-// Wait past the capture tail (the 80 ms release tail, s45) before asserting
+// Wait past the capture tail (the 250 ms release tail, s45) before asserting
 // the upload is in flight.
 await sleep(340);
 doc.dispatchEvent(new w.KeyboardEvent('keydown', { code: 'F13' })); // PTT during upload
@@ -2171,7 +2182,7 @@ console.log('--- scenario 25: big-button layout ---');
   pev(B.win, bigBtnB, 'pointerup', 22);
   await sleep(100); // upload in flight (batchDelayMs not yet elapsed)
   check('s25b: upload window renders WORKING, not a stale success', screenB() === 'busy', screenB());
-  await sleep(400); // failed upload lands
+  await sleep(650); // the 250 ms capture tail, then the 250 ms upload: the failure lands
   check('s25b: failed upload lands on the red screen', screenB() === 'fail', screenB());
   check('s25b: no-text upload failure copies the sentinel', B.win._clip === '##DICTATION_FAILED##', JSON.stringify(B.win._clip));
   B.batchFail = false;
@@ -2811,7 +2822,7 @@ console.log('--- scenario 29: batch-only product ---');
   check('s29: recording shows the live capture feedback (waveform + timer)', doc29.getElementById('recFeedback').style.display !== 'none');
   check('s29: no realtime WebSocket opens in batch mode', !socks29.some((s) => s.url.includes('/api/transcribe')));
   doc29.getElementById('recordBtn').click(); // stop -> capture tail -> upload -> deliver
-  await sleep(420); // past the capture tail (look-ahead 120 + release tail 80, s45)
+  await sleep(420); // past the capture tail (the 250 ms release tail, s45)
   check('s29: capture feedback hides once recording ends', doc29.getElementById('recFeedback').style.display === 'none');
   check('s29: batch text reaches the clipboard', (w29._clip || '').includes('Batch note'), w29._clip);
   // The saved Hybrid engine migrated to Batch: the history entry is tagged batch
@@ -4448,7 +4459,8 @@ console.log('--- scenario 42c: client link auth + loud 401 ---');
   // 2026-11-21: no noise gate and no look-ahead. The graph is
   //   mic -> makeup gain -> high-pass -> destination (recorded)
   //                                 \-> analyser (read-only leaf)
-  // and the only capture shaping left is the fixed 80 ms release tail.
+  // and the only capture shaping left is the fixed release tail (250 ms since
+  // 2026-12-06; it was 80).
   check('s45: the look-ahead and release-tail sliders are gone', !doc45.getElementById('gateLookahead') && !doc45.getElementById('releaseTail'));
 
   micRms = 0.05;
@@ -4466,7 +4478,7 @@ console.log('--- scenario 42c: client link auth + loud 401 ---');
   const analyser45 = audioWiring.analysers[audioWiring.analysers.length - 1];
   check('s45: the analyser is a read-only leaf', analyser45 && analyser45.out.length === 0, analyser45 && analyser45.out.length);
 
-  // The stop is DEFERRED by the 80 ms release tail.
+  // The stop is DEFERRED by the 250 ms release tail.
   stopCount45 = 0;
   doc45.getElementById('recordBtn').click(); // release
   await sleep(40);
@@ -4474,6 +4486,9 @@ console.log('--- scenario 42c: client link auth + loud 401 ---');
     recorder45 && recorder45.state === 'recording', recorder45 && recorder45.state);
   check('s45: the status already shows the busy state during the tail',
     doc45.getElementById('status').textContent.includes('Stopping'), doc45.getElementById('status').textContent);
+  await sleep(110);
+  check('s45: ...and still capturing 150 ms after release (the tail is 250 ms, no longer 80)',
+    recorder45 && recorder45.state === 'recording', recorder45 && recorder45.state);
   await sleep(300);
   check('s45: the recorder has stopped once the tail elapsed',
     recorder45 && recorder45.state === 'inactive', recorder45 && recorder45.state);
@@ -4482,7 +4497,7 @@ console.log('--- scenario 42c: client link auth + loud 401 ---');
   check('s45: the take still delivers normally after the tail',
     (w45._clip || '').includes('Tail note'), w45._clip);
 
-  // Old saved slider values are ignored: the tail stays 80 ms, no delay appears.
+  // Old saved slider values are ignored: the tail stays 250 ms, no delay appears.
   resetAudioWiring();
   const dom45b = mkDom45({ gateLookahead: '300', releaseTail: '0', gateOpen: '0.1', highpass: '0' });
   await sleep(150);
@@ -4498,7 +4513,7 @@ console.log('--- scenario 42c: client link auth + loud 401 ---');
   await sleep(30);
   check('s45: a saved release tail of 0 is ignored (still capturing at 30 ms)',
     recorder45 && recorder45.state === 'recording', recorder45 && recorder45.state);
-  await sleep(300);
+  await sleep(400);
   check('s45: ...and it stops exactly once after the fixed tail', stopCount45 === 1 && recorder45.state === 'inactive', stopCount45 + ' ' + recorder45.state);
   await sleep(600);
   check('s45: that take delivers too', (w45._clip || '').includes('Tail note'), w45._clip);

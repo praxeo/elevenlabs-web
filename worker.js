@@ -424,6 +424,14 @@ const STT_MODEL_ID = "scribe_v2_medical";
 // MVC) and worse on some long-take medical terms (spondylodiscitis, pleuritic,
 // "status post"), so it is a choice for the clinician to try.
 const STT_V3_MODEL_ID = "scribe_v3";
+// A fixed sampling seed on every ElevenLabs request (both models, both routes),
+// so a take and its re-runs ask for the same sampling. ElevenLabs calls it best
+// effort: v2 Medical still re-transcribes some takes differently at temperature
+// 0 (21 of the owner's 232 saved takes on a second pass; a 13 s test clip run 5
+// times came back in 2 versions with this seed, 3 without). It changes no
+// accuracy and costs nothing. Changing the number makes old saved takes'
+// re-runs non-comparable, so leave it.
+const STT_SEED = 1;
 const ELEVENLABS_STT_URL = "https://api.elevenlabs.io/v1/speech-to-text";
 const STT_MIN_AUDIO_BYTES = 1024;
 const STT_MAX_AUDIO_BYTES = 25 * 1024 * 1024;
@@ -452,6 +460,7 @@ function sttUpstreamFields(get, model) {
     fields.push(["diarize", "false"], ["num_speakers", "1"]);
   }
   fields.push(["temperature", "0"]);
+  fields.push(["seed", String(STT_SEED)]);
 
   // Word-granular timestamps guarantee the words[] array (with speaker_id)
   // the client needs to drop other speakers; otherwise honor the client's ask.
@@ -795,7 +804,7 @@ function streamFrameReader(body) {
 
 // ───── Choosing the service, and backing it up when it is slow or failing ─────
 // Four services can transcribe a take: ElevenLabs Scribe v2 Medical (the
-// default), Soniox (stt-async-v5), OpenAI gpt-transcribe and Mistral Voxtral
+// default), Soniox (stt-async-v6), OpenAI gpt-transcribe and Mistral Voxtral
 // Small Transcribe 3 (voxtral-small-transcribe-3-0). The client picks
 // the MAIN service and a BACKUP (Options, per device, sent as stt_primary /
 // stt_backup; an old client that sends neither gets ElevenLabs backed up by
@@ -829,7 +838,11 @@ const STT_SERVICE_NAMES = { elevenlabs: "ElevenLabs", scribe_v3: "Scribe v3", so
 // has a key for (Mistral replaced Soniox as the default on 2026-09-29).
 const STT_DEFAULT_BACKUPS = ["mistral", "soniox", "openai"];
 const SONIOX_API_URL = "https://api.soniox.com/v1";
-const SONIOX_MODEL = "stt-async-v5";
+// Pinned, never an alias, like Mistral's: stt-async-v6 (2026-11-03) replaced
+// stt-async-v5, which Soniox retires on 2026-12-15 by routing it to v6 without
+// notice. v6 writes spoken commands ("period", "new line") as words and money
+// as spoken ("15 dollars"); nothing here rewrites either.
+const SONIOX_MODEL = "stt-async-v6";
 const OPENAI_STT_URL = "https://api.openai.com/v1/audio/transcriptions";
 const OPENAI_STT_MODEL = "gpt-transcribe";
 // Context only, never a vocabulary list: OpenAI warns its keywords can make
@@ -1222,6 +1235,8 @@ async function archiveTake(env, t) {
       first_error: prev ? (prev.first_error || (prev.ok ? null : prev.error)) || null : null,
       // what the service that answered (else the main service) was sent
       keyterms: keytermsSentTo(provider || t.plan.primary, t.get),
+      // the sampling seed it was sent (ElevenLabs only), for a like-for-like re-run
+      seed: ["elevenlabs", "scribe_v3"].includes(provider || t.plan.primary) ? STT_SEED : null,
       diarize: t.get("diarize") === "true",
       noise_suppression: archiveBool(t.get("noise_suppression")),
       echo_cancel: archiveBool(t.get("echo_cancel")),
@@ -1913,6 +1928,7 @@ const INDEX_HTML = `<!doctype html>
     }
     .checkbox input { width: 16px; height: 16px; margin: 2px 0 0; padding: 0; flex: none; }
     .checkbox small.hint { display: block; margin-top: 2px; }
+    #keytermOver { color: var(--warn); font-weight: 600; }
     .pill {
       display: inline-block; margin-left: 8px; padding: 2px 8px; border-radius: 999px;
       font-family: var(--font-readout); font-size: 11.5px; letter-spacing: 0.02em;
@@ -2411,7 +2427,7 @@ const INDEX_HTML = `<!doctype html>
           <select id="sttPrimary">
             <option value="elevenlabs" selected>ElevenLabs Scribe v2 Medical</option>
             <option value="scribe_v3">ElevenLabs Scribe v3</option>
-            <option value="soniox">Soniox (stt-async-v5)</option>
+            <option value="soniox">Soniox (stt-async-v6)</option>
             <option value="openai">OpenAI gpt-transcribe</option>
             <option value="mistral">Mistral Voxtral Small Transcribe 3</option>
           </select>
@@ -2678,7 +2694,7 @@ right lower quadrant"></textarea>
   // time; ElevenLabs is always there). Booleans only.
   const STT_AVAILABLE    = (__STT_AVAILABLE__);
   const STT_NAMES        = { elevenlabs: "ElevenLabs", scribe_v3: "Scribe v3", soniox: "Soniox", openai: "OpenAI", mistral: "Mistral" };
-  const STT_LONG_NAMES   = { elevenlabs: "ElevenLabs Scribe v2 Medical", scribe_v3: "ElevenLabs Scribe v3", soniox: "Soniox (stt-async-v5)", openai: "OpenAI gpt-transcribe", mistral: "Mistral Voxtral Small Transcribe 3" };
+  const STT_LONG_NAMES   = { elevenlabs: "ElevenLabs Scribe v2 Medical", scribe_v3: "ElevenLabs Scribe v3", soniox: "Soniox (stt-async-v6)", openai: "OpenAI gpt-transcribe", mistral: "Mistral Voxtral Small Transcribe 3" };
   // Deployer-curated keyterm lists (pre-sanitized), injected at serve time.
   const KEYTERM_PRESETS  = (__KEYTERM_PRESETS__);
 
@@ -3276,6 +3292,10 @@ right lower quadrant"></textarea>
   // Batch keyterm caps (the Worker re-enforces these server-side too)
   const BATCH_KEYTERM_MAX_CHARS    = 49;
   const BATCH_KEYTERM_MAX_TERMS    = 1000;
+  // Over this many keyterms ElevenLabs bills every request as at least 20 s of
+  // audio (on top of the 20 % keyterm surcharge): with takes of a few seconds,
+  // several times the cost. The Vocabulary hint counts toward it and warns past it.
+  const KEYTERM_BILLING_FLOOR      = 100;
 
   const STORE_KEY              = "scribe_v2_transcripts_v9";
   const SETTINGS_KEY           = "scribe_v2_settings_v9";
@@ -3575,11 +3595,18 @@ right lower quadrant"></textarea>
     let alwaysCount = 0;
     for (const p of KEYTERM_PRESETS) { if (p.always) alwaysCount += p.terms.length; }
     const bt = effectiveKeyterms(BATCH_KEYTERM_MAX_CHARS, BATCH_KEYTERM_MAX_TERMS).length;
+    const over = bt > KEYTERM_BILLING_FLOOR;
     keytermHintEl.innerHTML =
       "Scribe biases toward these terms (one per line) plus the checked lists" +
       (alwaysCount ? " and " + alwaysCount + " built-in clinical terms that every device sends" : "") + ". " +
       "<strong>Keyterms add ~20 % to cost.</strong> " +
-      "Batch sends " + bt + " / 1000 (each &lt; 50 chars).";
+      (over
+        ? "<span id='keytermOver'>&#9888; Sends " + bt + " terms. Over " + KEYTERM_BILLING_FLOOR +
+          ", ElevenLabs bills every take as at least 20 s, so a 3 s take costs about 7 times as much." +
+          " Uncheck a list or remove terms to get back to " + KEYTERM_BILLING_FLOOR + ".</span>"
+        : "Sends " + bt + " of " + KEYTERM_BILLING_FLOOR + " terms (past " + KEYTERM_BILLING_FLOOR +
+          ", every take is billed as at least 20 s).");
+    keytermHintEl.classList.toggle("over", over);
   }
 
   /* ───── Mic gain label ───── */

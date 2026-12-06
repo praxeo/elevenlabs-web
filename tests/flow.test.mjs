@@ -841,6 +841,38 @@ check('always-on terms survive with box empty and nothing checked', alwaysTerms.
 check('box empty + nothing checked sends ONLY the always-on terms',
   ktD.length === new Set(alwaysTerms.map((t) => t.toLowerCase())).size, ktD.length + ' terms');
 
+// The Vocabulary hint counts toward the 100-term billing floor (over 100
+// keyterms, ElevenLabs bills every request as at least 20 s) and warns past it.
+const ktBox = doc.getElementById('keyterms');
+const ktHint = doc.getElementById('keytermHint');
+ktBox.dispatchEvent(new w.Event('input'));
+const alwaysN = new Set(alwaysTerms.map((t) => t.toLowerCase())).size;
+check('s18: the hint counts the terms sent toward 100',
+  ktHint.textContent.includes('Sends ' + alwaysN + ' of 100 terms') && /at least 20 s/.test(ktHint.textContent) &&
+  !doc.getElementById('keytermOver') && !ktHint.classList.contains('over'), ktHint.textContent);
+const bigList = optional.slice().sort((a, b) => b.terms.length - a.terms.length)[0];
+const bigBox = doc.querySelector('input[data-preset="' + bigList.id + '"]');
+bigBox.click();
+const bigN = new Set(alwaysTerms.concat(bigList.terms).map((t) => t.toLowerCase())).size;
+const ktOver = doc.getElementById('keytermOver');
+check('s18: checking a list that crosses 100 warns: the count, the 20 s billing, what to do',
+  bigN > 100 && !!ktOver && ktHint.classList.contains('over') && ktOver.textContent.includes('Sends ' + bigN + ' terms') &&
+  /bills every take as at least 20 s/.test(ktOver.textContent) && /Uncheck a list or remove terms/.test(ktOver.textContent),
+  bigN + ' | ' + ktHint.textContent);
+bigBox.click();
+check('s18: unchecking it takes the warning away',
+  !doc.getElementById('keytermOver') && !ktHint.classList.contains('over') && ktHint.textContent.includes('Sends ' + alwaysN + ' of 100'), ktHint.textContent);
+ktBox.value = Array.from({ length: 101 - alwaysN }, (_, i) => 'customterm' + i).join('\n');
+ktBox.dispatchEvent(new w.Event('input'));
+check('s18: typed terms count too: one past 100 warns',
+  !!doc.getElementById('keytermOver') && doc.getElementById('keytermOver').textContent.includes('Sends 101 terms'), ktHint.textContent);
+ktBox.value = Array.from({ length: 100 - alwaysN }, (_, i) => 'customterm' + i).join('\n');
+ktBox.dispatchEvent(new w.Event('input'));
+check('s18: exactly 100 does not warn', !doc.getElementById('keytermOver') && ktHint.textContent.includes('Sends 100 of 100'), ktHint.textContent);
+ktBox.value = '';
+ktBox.dispatchEvent(new w.Event('input'));
+await sleep(400); // let the debounced settings save settle before the next scenario
+
 // ===== Scenario 19: phone mic session =====
 console.log('--- scenario 19: phone mic session ---');
 {
@@ -5051,6 +5083,7 @@ console.log('--- scenario 49: upstream request = scribe_v2_medical, shape unchan
     check('s49a: exactly one model_id field', f.getAll('model_id').length === 1, f.getAll('model_id').length);
     check('s49a: language_code stays en', f.get('language_code') === 'en', f.get('language_code'));
     check('s49a: temperature stays 0', f.get('temperature') === '0', f.get('temperature'));
+    check('s49a: a fixed sampling seed (1), exactly once', f.get('seed') === '1' && f.getAll('seed').length === 1, f.getAll('seed').join(','));
     check('s49a: desktop keeps diarize=false + num_speakers=1',
       f.get('diarize') === 'false' && f.get('num_speakers') === '1', f.get('diarize') + '/' + f.get('num_speakers'));
     check('s49a: word timestamps pass through', f.get('timestamps_granularity') === 'word', f.get('timestamps_granularity'));
@@ -5071,6 +5104,7 @@ console.log('--- scenario 49: upstream request = scribe_v2_medical, shape unchan
     check('s49b: diarize=true with no forced num_speakers',
       g.get('diarize') === 'true' && !g.has('num_speakers'), g.get('diarize') + '/' + g.get('num_speakers'));
     check('s49b: diarize keeps word timestamps (speaker_id per word)', g.get('timestamps_granularity') === 'word', g.get('timestamps_granularity'));
+    check('s49b: the diarize take carries the same seed', g.get('seed') === '1', g.get('seed'));
   } finally {
     globalThis.fetch = realFetch;
   }
@@ -5221,6 +5255,8 @@ console.log('--- scenario 50: /api/transcribe-stream (Worker) ---');
         JSON.stringify(streamFields) === JSON.stringify(batchFields), JSON.stringify(streamFields));
       check('s50b: ...on Scribe v2 Medical', streamFields[0] && streamFields[0][0] === 'model_id' && streamFields[0][1] === 'scribe_v2_medical',
         JSON.stringify(streamFields[0]));
+      check('s50b: ...with the same seed as the batch route',
+        streamFields.filter(([k]) => k === 'seed').map(([, v]) => v).join(',') === '1', JSON.stringify(streamFields.filter(([k]) => k === 'seed')));
     }
 
     // (c) the phone surface's diarize shape rides the stream too
@@ -6294,8 +6330,8 @@ console.log('--- scenario 54: the main service and its backup (Worker) ---');
     const up = sxCalls().find((c) => c.method === 'POST' && c.url.endsWith('/files'));
     check('s54b: Soniox gets the SAME audio, byte for byte', !!up && Buffer.compare(up.fileBytes, Buffer.from(audio54)) === 0, up && up.fileBytes.length);
     const cfg = (sxCalls().find((c) => c.config) || {}).config || {};
-    check('s54b: the job is stt-async-v5, English (strict), on that file',
-      cfg.model === 'stt-async-v5' && cfg.file_id === 'file-1' && JSON.stringify(cfg.language_hints) === '["en"]' && cfg.language_hints_strict === true,
+    check('s54b: the job is stt-async-v6, English (strict), on that file',
+      cfg.model === 'stt-async-v6' && cfg.file_id === 'file-1' && JSON.stringify(cfg.language_hints) === '["en"]' && cfg.language_hints_strict === true,
       JSON.stringify(cfg));
     check('s54b: the keyterms become Soniox context terms, with a medical domain',
       JSON.stringify(cfg.context && cfg.context.terms) === '["metoprolol","hematochezia"]' &&
@@ -6919,13 +6955,13 @@ console.log('--- scenario 54: the main service and its backup (Worker) ---');
   selP.value = 'soniox';
   selP.dispatchEvent(new (A.win().Event)('change'));
   check('s56: choosing Soniox moves the backup to ElevenLabs', A.doc.getElementById('sttBackup').value === 'elevenlabs', A.doc.getElementById('sttBackup').value);
-  check('s56: ...and says so in the status', /Transcription service: Soniox \(stt-async-v5\), backed up by ElevenLabs\./.test(A.doc.getElementById('status').textContent), A.doc.getElementById('status').textContent);
+  check('s56: ...and says so in the status', /Transcription service: Soniox \(stt-async-v6\), backed up by ElevenLabs\./.test(A.doc.getElementById('status').textContent), A.doc.getElementById('status').textContent);
   check('s56: ...and the hint says Soniox starts at the release (only ElevenLabs streams)', /only ElevenLabs uploads while you dictate/i.test(A.doc.getElementById('sttHint').textContent), A.doc.getElementById('sttHint').textContent);
   reply = () => ({ text: 'Soniox note.', words: [], stt_provider: 'soniox' });
   await take56(A);
   check('s56: the next take asks for Soniox, backed up by ElevenLabs', A.sent[1] && A.sent[1].primary === 'soniox' && A.sent[1].backup === 'elevenlabs', JSON.stringify(A.sent[1]));
   const stA = A.doc.getElementById('status');
-  check('s56: a Soniox take says so, as a clean success', /Transcribed by Soniox \(stt-async-v5\)\./.test(stA.textContent) && stA.className.includes('ok') && stA.textContent.includes('Done!'), stA.className + ' | ' + stA.textContent);
+  check('s56: a Soniox take says so, as a clean success', /Transcribed by Soniox \(stt-async-v6\)\./.test(stA.textContent) && stA.className.includes('ok') && stA.textContent.includes('Done!'), stA.className + ' | ' + stA.textContent);
   const ringA = JSON.parse(A.win().localStorage.getItem('scribe_v2_timing_v9') || '[]');
   check('s56: the timing log names the main service and why it did not stream',
     ringA[0] && ringA[0].primary === 'soniox' && ringA[0].provider === 'soniox' && ringA[0].fallback === false && /main service Soniox/.test(ringA[0].pathNote || ''), JSON.stringify(ringA[0]));
@@ -8369,6 +8405,7 @@ console.log('--- scenario 64: saved takes (R2) ---');
     check('s64a: ...and the settings that produced it', JSON.stringify(j.keyterms) === '["metoprolol","hematochezia"]' && j.diarize === false &&
       j.noise_suppression === true && j.echo_cancel === false && j.mic_gain === 3 && j.surface === 'phone',
       JSON.stringify([j.keyterms, j.diarize, j.noise_suppression, j.echo_cancel, j.mic_gain, j.surface]));
+    check('s64a: ...and the sampling seed ElevenLabs was sent', j.seed === 1, JSON.stringify(j.seed));
     const elKeys = elForms[0] || [];
     check('s64a2: the device fields never reach ElevenLabs',
       elKeys.length > 0 && !['save_take', 'noise_suppression', 'echo_cancel', 'mic_gain', 'surface', 'rec_ms', 'passphrase'].some((k) => elKeys.includes(k)), elKeys.join(','));
@@ -8453,8 +8490,9 @@ console.log('--- scenario 64: saved takes (R2) ---');
     await settle();
     j = recOf(b, shaA) || {};
     check('s64h: a backup take names the backup, its model and why', j.ok === true && j.primary === 'elevenlabs' && j.provider === 'soniox' &&
-      j.fallback === true && /^ElevenLabs had not answered/.test(j.fallback_reason || '') && j.model === 'stt-async-v5' && j.text === 'Soniox text.',
+      j.fallback === true && /^ElevenLabs had not answered/.test(j.fallback_reason || '') && j.model === 'stt-async-v6' && j.text === 'Soniox text.',
       JSON.stringify([j.provider, j.fallback, j.fallback_reason, j.model, j.text]));
+    check('s64h: ...with no seed (Soniox was not sent one)', j.seed === null, JSON.stringify(j.seed));
     check('s64h: ...and the raw answer carries no labels of ours', j.answer && !('stt_provider' in j.answer) && !('stt_fallback' in j.answer) && !('stt_note' in j.answer),
       String(JSON.stringify(j.answer)).slice(0, 200));
 
@@ -8859,6 +8897,7 @@ console.log('--- scenario 66: ElevenLabs Scribe v3 as its own service ---');
       f.get('timestamps_granularity') === 'word' && f.get('no_verbatim') === 'true' && f.get('tag_audio_events') === 'false' && f.get('file_format') === 'other',
       [...f.keys()].join(','));
     check('s66a: numbers_format=digits (v3 only)', f.get('numbers_format') === 'digits' && f.getAll('numbers_format').length === 1, f.get('numbers_format'));
+    check('s66a: the same fixed seed as v2 Medical', f.get('seed') === '1' && f.getAll('seed').length === 1, f.getAll('seed').join(','));
     check('s66a: no secondary languages, no transcript edit, no entity detection',
       !f.has('secondary_language_codes') && !f.has('transcript_edit') && !f.has('entity_detection') && !f.has('additional_formats'), [...f.keys()].join(','));
     check('s66a: the keyterms ride along', f.getAll('keyterms').join('|') === 'melena|spondylodiscitis', f.getAll('keyterms').join('|'));

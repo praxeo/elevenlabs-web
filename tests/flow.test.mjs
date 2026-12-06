@@ -6297,9 +6297,19 @@ console.log('--- scenario 54: the main service and its backup (Worker) ---');
     check('s54b: the job is stt-async-v5, English (strict), on that file',
       cfg.model === 'stt-async-v5' && cfg.file_id === 'file-1' && JSON.stringify(cfg.language_hints) === '["en"]' && cfg.language_hints_strict === true,
       JSON.stringify(cfg));
-    check('s54b: the keyterms become Soniox context terms, with a medical domain',
+    check('s54b: the keyterms become Soniox context terms, with the clinical domain first',
       JSON.stringify(cfg.context && cfg.context.terms) === '["metoprolol","hematochezia"]' &&
-      (cfg.context.general || []).some((g) => g.key === 'domain' && g.value === 'Healthcare'), JSON.stringify(cfg.context));
+      (cfg.context.general || [])[0] && cfg.context.general[0].key === 'domain' && cfg.context.general[0].value === 'clinical medicine', JSON.stringify(cfg.context));
+    const gen54 = (cfg.context && cfg.context.general) || [];
+    check("s54b: the context follows Soniox's guide: 2 to 8 short general facts (a few-word key, a label for a value, no sentence)",
+      gen54.length >= 2 && gen54.length <= 8 &&
+      gen54.every((g) => typeof g.key === 'string' && g.key.split(' ').length <= 3 && typeof g.value === 'string' && g.value.length > 0 && g.value.length <= 100 && !/[.!?]$/.test(g.value)) &&
+      gen54.some((g) => g.key === 'speaker' && /clinician/.test(g.value)) && gen54.some((g) => g.key === 'setting' && /health record/.test(g.value)),
+      JSON.stringify(gen54));
+    check('s54b: ...plus medical background text naming the kinds of words a chart note uses',
+      typeof cfg.context.text === 'string' && /Medications with doses, routes and frequencies/.test(cfg.context.text) &&
+      /status post/.test(cfg.context.text) && /assessment and plan/.test(cfg.context.text) && cfg.context.text.length < 2000,
+      JSON.stringify(cfg.context.text));
     check('s54b: no diarization unless the take asked for it', cfg.enable_speaker_diarization === false, cfg.enable_speaker_diarization);
     check('s54b: every Soniox call carries the Soniox key, never the ElevenLabs key or the access code',
       sxCalls().every((c) => c.headers.authorization === 'Bearer sx-key') &&
@@ -6468,6 +6478,24 @@ console.log('--- scenario 54: the main service and its backup (Worker) ---');
     body = await r.json();
     check('s54r: Soniox as the main service answers, labelled, and ElevenLabs is never asked',
       r.status === 200 && body.stt_provider === 'soniox' && !body.stt_fallback && elCalls().length === 0, r.status + ' ' + JSON.stringify(body).slice(0, 120) + ' el=' + elCalls().length);
+    await settle();
+    // A very long keyterm list: the keyterms take only what fits, so the whole
+    // context stays under Soniox's limit (over it, Soniox refuses the job).
+    const longTerms54 = [];
+    for (let i = 0; i < 1000; i++) longTerms54.push('Clinical term ' + i + ' ' + 'abcdefghij'.repeat(3));
+    reset({ mode: 'ok' });
+    r = await worker.default.fetch(mkUpload54({ primary: 'soniox', backup: 'elevenlabs', keyterms: longTerms54 }), env54, ctx);
+    body = await r.json();
+    const cfgLong = (sxCalls().find((c) => c.config) || {}).config || {};
+    const ctxLong = cfgLong.context || {};
+    const termsLong = ctxLong.terms || [];
+    check('s54r: a 1000-term list keeps the whole Soniox context under 9,000 characters (the limit is ~10,000)',
+      r.status === 200 && body.stt_provider === 'soniox' && JSON.stringify(ctxLong).length <= 9000 && JSON.stringify(termsLong).length <= 6000 + 2,
+      r.status + ' ctx=' + JSON.stringify(ctxLong).length + ' terms=' + JSON.stringify(termsLong).length);
+    check('s54r: ...the terms sent are the first ones, in order, and the clinical background is still there',
+      termsLong.length > 50 && termsLong.length < 1000 && termsLong.every((t, i) => t === longTerms54[i]) &&
+      Array.isArray(ctxLong.general) && ctxLong.general.length >= 2 && typeof ctxLong.text === 'string' && ctxLong.text.length > 0,
+      termsLong.length + ' terms');
     await settle();
 
     // (s) OpenAI as the BACKUP of a silent ElevenLabs

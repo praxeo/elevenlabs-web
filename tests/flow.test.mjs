@@ -590,7 +590,7 @@ fetchQueue.push({ delayMs: 800, status: 200, body: { text: 'Slow upload note.' }
 doc.getElementById('recordBtn').click();
 await sleep(120);
 doc.getElementById('recordBtn').click(); // stop -> capture tail drains, then the slow upload starts
-// Wait past the capture tail (the 80 ms release tail, s45) before asserting
+// Wait past the capture tail (the 150 ms release tail, s45) before asserting
 // the upload is in flight.
 await sleep(340);
 doc.dispatchEvent(new w.KeyboardEvent('keydown', { code: 'F13' })); // PTT during upload
@@ -2799,7 +2799,7 @@ console.log('--- scenario 29: batch-only product ---');
   check('s29: recording shows the live capture feedback (waveform + timer)', doc29.getElementById('recFeedback').style.display !== 'none');
   check('s29: no realtime WebSocket opens in batch mode', !socks29.some((s) => s.url.includes('/api/transcribe')));
   doc29.getElementById('recordBtn').click(); // stop -> capture tail -> upload -> deliver
-  await sleep(420); // past the capture tail (look-ahead 120 + release tail 80, s45)
+  await sleep(420); // past the capture tail (the 150 ms release tail, s45) and the upload
   check('s29: capture feedback hides once recording ends', doc29.getElementById('recFeedback').style.display === 'none');
   check('s29: batch text reaches the clipboard', (w29._clip || '').includes('Batch note'), w29._clip);
   // The saved Hybrid engine migrated to Batch: the history entry is tagged batch
@@ -4436,7 +4436,8 @@ console.log('--- scenario 42c: client link auth + loud 401 ---');
   // 2026-11-21: no noise gate and no look-ahead. The graph is
   //   mic -> makeup gain -> high-pass -> destination (recorded)
   //                                 \-> analyser (read-only leaf)
-  // and the only capture shaping left is the fixed 80 ms release tail.
+  // and the only capture shaping left is the fixed 150 ms release tail
+  // (80 ms until 2026-12-06).
   check('s45: the look-ahead and release-tail sliders are gone', !doc45.getElementById('gateLookahead') && !doc45.getElementById('releaseTail'));
 
   micRms = 0.05;
@@ -4454,7 +4455,7 @@ console.log('--- scenario 42c: client link auth + loud 401 ---');
   const analyser45 = audioWiring.analysers[audioWiring.analysers.length - 1];
   check('s45: the analyser is a read-only leaf', analyser45 && analyser45.out.length === 0, analyser45 && analyser45.out.length);
 
-  // The stop is DEFERRED by the 80 ms release tail.
+  // The stop is DEFERRED by the 150 ms release tail.
   stopCount45 = 0;
   doc45.getElementById('recordBtn').click(); // release
   await sleep(40);
@@ -4462,7 +4463,11 @@ console.log('--- scenario 42c: client link auth + loud 401 ---');
     recorder45 && recorder45.state === 'recording', recorder45 && recorder45.state);
   check('s45: the status already shows the busy state during the tail',
     doc45.getElementById('status').textContent.includes('Stopping'), doc45.getElementById('status').textContent);
-  await sleep(300);
+  await sleep(70);
+  check('s45: ...and still capturing 110 ms after release (past the old 80 ms tail)',
+    recorder45 && recorder45.state === 'recording', recorder45 && recorder45.state);
+  check('s45: not stopped yet at 110 ms', stopCount45 === 0, stopCount45);
+  await sleep(260);
   check('s45: the recorder has stopped once the tail elapsed',
     recorder45 && recorder45.state === 'inactive', recorder45 && recorder45.state);
   check('s45: the recorder was stopped EXACTLY once (no double-stop)', stopCount45 === 1, stopCount45);
@@ -4470,7 +4475,7 @@ console.log('--- scenario 42c: client link auth + loud 401 ---');
   check('s45: the take still delivers normally after the tail',
     (w45._clip || '').includes('Tail note'), w45._clip);
 
-  // Old saved slider values are ignored: the tail stays 80 ms, no delay appears.
+  // Old saved slider values are ignored: the tail stays 150 ms, no delay appears.
   resetAudioWiring();
   const dom45b = mkDom45({ gateLookahead: '300', releaseTail: '0', gateOpen: '0.1', highpass: '0' });
   await sleep(150);

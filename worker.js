@@ -3096,8 +3096,12 @@ right lower quadrant"></textarea>
   // [ACCURACY] Capture tail: keep recording this long past the PTT release so
   // a fast let-go cannot truncate the last syllable. (Until 2026-11-21 a
   // 120 ms gate look-ahead added to it; with no gate there is nothing to look
-  // ahead of, and every take lands that much sooner.)
-  const RELEASE_TAIL_MS = 80;
+  // ahead of, and every take lands that much sooner.) 80 -> 150 ms on
+  // 2026-12-06: in the saved takes, about 1 in 15 still had speech-level
+  // sound running into the very end of the recording (a trailing "-itis",
+  // "exam"), two of them among the misheard ones. Costs ~70 ms per take;
+  // 200 ms was judged too much.
+  const RELEASE_TAIL_MS = 150;
   const HOTKEY_TAP_MS      = 400;   // press shorter than this = tap (toggle); longer = hold (PTT)
   const CTX_INTERRUPT_GRACE_MS = 400; // an AudioContext must stay non-"running" THIS long mid-dictation before alarming — iOS fires spurious interrupted->running blips that drop no audio; only a sustained interruption (which freezes the analyser + loses speech) is real
 

@@ -252,6 +252,11 @@ export const REVIEW_HTML = `<!doctype html>
 
   async function show(i) {
     var seq = ++showSeq;
+    // Nothing can be saved until this take is on screen: an Enter pressed
+    // while it loads must not save the previous take again.
+    cur = null;
+    $("saveBtn").disabled = true;
+    $("unusableBtn").disabled = true;
     if (i < 0) i = 0;
     pos = i;
     renderProgress();
@@ -286,6 +291,8 @@ export const REVIEW_HTML = `<!doctype html>
     $("voices").hidden = !v;
     $("voices").textContent = v ? "Another voice was heard: " + v + ". Keep only your own words." : "";
     updateSaveLabel();
+    $("saveBtn").disabled = false;
+    $("unusableBtn").disabled = false;
     $("prevBtn").disabled = i === 0;
     setStatus(note, note ? "ok" : "");
     note = "";

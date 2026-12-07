@@ -9375,6 +9375,30 @@ console.log('--- scenario 67: proofreading the saved takes ---');
   check('s67g: the right code loads the takes (all reviewed here)', codeBox.hidden && /caught up/i.test(Q.doc.getElementById('progress').textContent), Q.doc.getElementById('progress').textContent);
   check('s67g: ...and the page never writes the app\'s saved code', Q.win.localStorage.getItem('scribe_v2_passphrase_v9') === null);
   Q.dom.window.close();
+
+  // (h) a second Enter while the next take is still loading saves nothing
+  // and skips nothing (it used to re-save the last take and drop the next one
+  // from the queue unseen)
+  for (const k of [...bucketF.objs.keys()]) if (k.startsWith('reviews/')) bucketF.objs.delete(k);
+  const puts = [];
+  const H = mkPage('sesame');
+  const slowFetch = H.win.fetch;
+  H.win.fetch = (url, init = {}) => {
+    if ((init.method || 'GET') === 'PUT') puts.push(String(url));
+    const detail = /\/api\/review\/takes\/[0-9a-f]{64}$/.test(String(url)) && (init.method || 'GET') === 'GET';
+    return detail ? sleep(150).then(() => slowFetch(url, init)) : slowFetch(url, init);
+  };
+  const hx = () => H.doc.getElementById('text');
+  await waitFor(() => hx() && hx().value === 'Ankle swelling.');
+  await sleep(20);
+  hx().dispatchEvent(new H.win.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  await waitFor(() => reviewOf(T3));
+  hx().dispatchEvent(new H.win.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  await waitFor(() => hx().value === 'No fever or chills. Hello there.', 3000);
+  await sleep(300);
+  check('s67h: Enter pressed again while the next take loads saves nothing more', puts.length === 1 && reviewOf(T2) === null, JSON.stringify(puts.map((u) => u.slice(-8))) + ' ' + JSON.stringify(reviewOf(T2)));
+  check('s67h: ...and the next take is on screen, not skipped', hx().value === 'No fever or chills. Hello there.' && /2 to review/.test(H.doc.getElementById('progress').textContent), JSON.stringify(hx().value) + ' | ' + H.doc.getElementById('progress').textContent);
+  H.dom.window.close();
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

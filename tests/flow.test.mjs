@@ -9123,5 +9123,338 @@ console.log('--- scenario 66: ElevenLabs Scribe v3 as its own service ---');
   B.dom.window.close();
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// 67. [DATA] Proofreading the saved takes (/review). The owner listens to each
+//     saved take and confirms or fixes its transcript; the corrected text is
+//     the reference a dataset is built on. Behind the access code; the review
+//     is its own object (reviews/<sha>.json) so it never touches the saved
+//     take, and a re-save of the take can never erase it.
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('--- scenario 67: proofreading the saved takes ---');
+{
+  const hex67 = (s) => createHash('sha256').update(s).digest('hex');
+  const mkBucket67 = () => {
+    const objs = new Map();
+    let clock = Date.parse('2026-12-05T10:00:00Z');
+    const b = {
+      objs, pageMax: 2, lists: 0,
+      async put(k, v, o = {}) {
+        let buf;
+        if (typeof v === 'string') buf = Buffer.from(v);
+        else if (v instanceof ArrayBuffer) buf = Buffer.from(new Uint8Array(v));
+        else if (ArrayBuffer.isView(v)) buf = Buffer.from(v.buffer, v.byteOffset, v.byteLength);
+        else buf = Buffer.from(await v.arrayBuffer());
+        objs.set(k, { buf, httpMetadata: o.httpMetadata || {}, customMetadata: o.customMetadata || {}, uploaded: new Date(clock += 60000) });
+        return {};
+      },
+      async get(k) {
+        const o = objs.get(k);
+        if (!o) return null;
+        return {
+          key: k, size: o.buf.length, uploaded: o.uploaded, httpMetadata: o.httpMetadata, customMetadata: o.customMetadata,
+          text: async () => o.buf.toString(),
+          json: async () => JSON.parse(o.buf.toString()),
+          arrayBuffer: async () => o.buf.buffer.slice(o.buf.byteOffset, o.buf.byteOffset + o.buf.length),
+          get body() { return new Blob([o.buf]).stream(); },
+        };
+      },
+      async head(k) {
+        const o = objs.get(k);
+        return o ? { key: k, size: o.buf.length, uploaded: o.uploaded, httpMetadata: o.httpMetadata, customMetadata: o.customMetadata } : null;
+      },
+      // Real R2 pages at 1000; this one pages at pageMax so a handler that
+      // ignores `truncated` misses takes.
+      async list(opts = {}) {
+        b.lists++;
+        const prefix = opts.prefix || '';
+        const keys = [...objs.keys()].filter((k) => k.startsWith(prefix)).sort();
+        const start = opts.cursor ? Number(opts.cursor) : 0;
+        const n = Math.min(opts.limit || 1000, b.pageMax);
+        const page = keys.slice(start, start + n);
+        const withMeta = (opts.include || []).includes('customMetadata');
+        return {
+          objects: page.map((k) => { const o = objs.get(k); return Object.assign({ key: k, size: o.buf.length, uploaded: o.uploaded }, withMeta ? { customMetadata: o.customMetadata } : {}); }),
+          truncated: start + n < keys.length,
+          cursor: start + n < keys.length ? String(start + n) : undefined,
+        };
+      },
+    };
+    return b;
+  };
+  const w67 = (t, s, e, spk) => ({ text: t, start: s, end: e, type: 'word', speaker_id: spk || 'speaker_0', logprob: -0.01 });
+  const sp67 = (s, e) => ({ text: ' ', start: s, end: e, type: 'spacing', speaker_id: 'speaker_0' });
+  const seedTake = async (b, id, o) => {
+    const ext = o.ext || 'webm';
+    const audio = Buffer.from(o.audio || ('AUDIO-' + id));
+    await b.put('takes/' + id + '.' + ext, audio, { httpMetadata: { contentType: o.type || 'audio/webm;codecs=opus' } });
+    const rec = {
+      v: 1, saved_at: o.saved_at, audio_file: id + '.' + ext, audio_sha256: id, audio_bytes: audio.length,
+      audio_type: o.type || 'audio/webm;codecs=opus', rec_ms: o.rec_ms, route: 'batch', ok: true, status: 200,
+      primary: o.provider, provider: o.provider, fallback: false, fallback_reason: null, model: o.model,
+      text: o.text, answer: { language_code: 'eng', text: o.text, words: o.words || [], audio_duration_secs: o.rec_ms / 1000 },
+      error: null, first_error: null, keyterms: ['hematochezia'], seed: 1, diarize: true,
+      noise_suppression: false, echo_cancel: false, mic_gain: 2, surface: 'desktop',
+    };
+    await b.put('takes/' + id + '.json', JSON.stringify(rec), { httpMetadata: { contentType: 'application/json' } });
+    return { audio, rec };
+  };
+  const T1 = hex67('take-1'), T2 = hex67('take-2'), T3 = hex67('take-3');
+  const bucket = mkBucket67();
+  const t1 = await seedTake(bucket, T1, {
+    saved_at: '2026-12-05T10:01:00.000Z', rec_ms: 2300, provider: 'elevenlabs', model: 'scribe_v2_medical',
+    text: 'Chest pain for 2 days.', words: [w67('Chest', 0.1, 0.4), sp67(0.4, 0.45), w67('pain', 0.45, 0.7), sp67(0.7, 0.75), w67('for', 0.75, 0.9), w67('2', 0.9, 1.0), w67('days.', 1.0, 1.4)],
+  });
+  await seedTake(bucket, T2, {
+    saved_at: '2026-12-05T10:03:00.000Z', rec_ms: 3100, provider: 'elevenlabs', model: 'scribe_v2_medical',
+    text: 'No fever or chills. Hello there.',
+    words: [w67('No', 0.1, 0.3), w67('fever', 0.3, 0.6), w67('or', 0.6, 0.7), w67('chills.', 0.7, 1.1), w67('Hello', 1.5, 1.8, 'speaker_1'), w67('there.', 1.8, 2.1, 'speaker_1')],
+  });
+  const t3 = await seedTake(bucket, T3, {
+    saved_at: '2026-12-05T10:05:00.000Z', rec_ms: 1200, provider: 'scribe_v3', model: 'scribe_v3', ext: 'mp4', type: 'audio/mp4',
+    text: 'Ankle swelling.', words: [w67('Ankle', 0.1, 0.5), w67('swelling.', 0.5, 1.0)],
+  });
+  const ctx = { waitUntil() {} };
+  const env67 = { ELEVENLABS_API_KEY: 'srv-key', APP_PASSPHRASE: 'sesame', TAKES: bucket };
+  const call = (path, o = {}, env = env67) => worker.default.fetch(new Request('https://dictation.test' + path, {
+    method: o.method || 'GET',
+    headers: Object.assign({}, o.code === undefined ? { 'x-app-auth': 'sesame' } : (o.code === null ? {} : { 'x-app-auth': o.code }), o.body !== undefined ? { 'content-type': 'application/json' } : {}),
+    body: o.body !== undefined ? (typeof o.body === 'string' ? o.body : JSON.stringify(o.body)) : undefined,
+  }), env, ctx);
+
+  // (a) the page, and who may use it
+  const page = await call('/review', { code: null });
+  const pageHtml = await page.text();
+  check('s67a: /review serves a page, never cached', page.status === 200 && /text\/html/.test(page.headers.get('content-type') || '') && page.headers.get('cache-control') === 'no-store', page.status + ' ' + page.headers.get('content-type'));
+  const pageJs = pageHtml.slice(pageHtml.indexOf('<script>') + 8, pageHtml.indexOf('</' + 'script>'));
+  let parses = true;
+  try { new Function(pageJs); } catch (e) { parses = String(e); }
+  check('s67a: ...whose script parses', pageJs.length > 200 && parses === true, parses);
+  check('s67a: no access code -> 401, nothing listed', (await call('/api/review/takes', { code: null })).status === 401);
+  check('s67a: a wrong access code -> 401', (await call('/api/review/takes', { code: 'nope' })).status === 401);
+  check('s67a: a server with no access code (BYO) -> 403', (await call('/api/review/takes', {}, { ELEVENLABS_API_KEY: 'k', TAKES: bucket })).status === 403);
+  check('s67a: no TAKES bucket -> 503', (await call('/api/review/takes', {}, { ELEVENLABS_API_KEY: 'k', APP_PASSPHRASE: 'sesame' })).status === 503);
+
+  // (b) the list: every take, newest first, audio files not counted
+  let r = await call('/api/review/takes');
+  let body = await r.json();
+  const ids = (body.takes || []).map((t) => t.id);
+  check('s67b: the list holds every take, newest first, across R2 pages', r.status === 200 && JSON.stringify(ids) === JSON.stringify([T3, T2, T1]), JSON.stringify(ids));
+  check('s67b: ...none reviewed yet', (body.takes || []).every((t) => t.review === null), JSON.stringify(body.takes));
+
+  // (c) one take: what the page shows
+  r = await call('/api/review/takes/' + T2);
+  body = await r.json();
+  check('s67c: a take comes with its raw text, service and length', r.status === 200 && body.text === 'No fever or chills. Hello there.' && body.model === 'scribe_v2_medical' && body.provider === 'elevenlabs' && body.rec_ms === 3100, JSON.stringify(body).slice(0, 300));
+  check('s67c: ...its words with their speakers (spacing dropped)', Array.isArray(body.words) && body.words.length === 6 && body.words[4].speaker_id === 'speaker_1' && body.words[4].text === 'Hello', JSON.stringify(body.words));
+  check('s67c: ...and no review yet', body.review === null, JSON.stringify(body.review));
+  check('s67c: an unknown take -> 404', (await call('/api/review/takes/' + hex67('nope'))).status === 404);
+  check('s67c: a malformed id -> 400', (await call('/api/review/takes/..%2Fsecrets')).status === 400);
+
+  // (d) the audio, exactly as saved, typed from the take
+  r = await call('/api/review/takes/' + T1 + '/audio');
+  let bytes = Buffer.from(await r.arrayBuffer());
+  check('s67d: the audio comes back byte for byte, typed webm', r.status === 200 && bytes.equals(t1.audio) && /^audio\/webm/.test(r.headers.get('content-type') || ''), r.status + ' ' + r.headers.get('content-type'));
+  r = await call('/api/review/takes/' + T3 + '/audio');
+  bytes = Buffer.from(await r.arrayBuffer());
+  check('s67d: an iPhone take is served from its .mp4 as audio/mp4', r.status === 200 && bytes.equals(t3.audio) && r.headers.get('content-type') === 'audio/mp4', r.status + ' ' + r.headers.get('content-type'));
+  check('s67d: no access code, no audio', (await call('/api/review/takes/' + T1 + '/audio', { code: null })).status === 401);
+
+  // (e) saving a review
+  const takeJsonBefore = Buffer.from(bucket.objs.get('takes/' + T1 + '.json').buf);
+  r = await call('/api/review/takes/' + T1, { method: 'PUT', body: { text: '  Chest pain for 2 days.  ', unusable: false, noisy: false } });
+  body = await r.json();
+  const rev1 = bucket.objs.get('reviews/' + T1 + '.json');
+  const rev1j = rev1 ? JSON.parse(rev1.buf.toString()) : {};
+  check('s67e: the text as the service wrote it is saved as CORRECT', r.status === 200 && body.review && body.review.verdict === 'ok' && rev1j.verdict === 'ok' && rev1j.text === 'Chest pain for 2 days.', r.status + ' ' + JSON.stringify(body));
+  check('s67e: ...in its own object, with the raw text and the service beside it', rev1j.raw_text === 'Chest pain for 2 days.' && rev1j.model === 'scribe_v2_medical' && rev1j.id === T1 && typeof rev1j.reviewed_at === 'string' && rev1.customMetadata.verdict === 'ok', JSON.stringify(rev1j) + ' ' + JSON.stringify(rev1 && rev1.customMetadata));
+  check('s67e: ...and the saved take is untouched', bucket.objs.get('takes/' + T1 + '.json').buf.equals(takeJsonBefore));
+  r = await call('/api/review/takes/' + T2, { method: 'PUT', body: { text: 'No fever or chills.', unusable: false, noisy: true } });
+  body = await r.json();
+  check('s67e: a changed text is saved as FIXED, noisy kept', r.status === 200 && body.review.verdict === 'fixed' && body.review.text === 'No fever or chills.' && body.review.noisy === true && body.review.raw_text === 'No fever or chills. Hello there.', JSON.stringify(body));
+  r = await call('/api/review/takes/' + T3, { method: 'PUT', body: { text: 'whatever', unusable: true, noisy: false } });
+  body = await r.json();
+  check('s67e: UNUSABLE keeps no reference text', r.status === 200 && body.review.verdict === 'unusable' && body.review.text === null, JSON.stringify(body));
+  r = await call('/api/review/takes');
+  body = await r.json();
+  const verdicts = Object.fromEntries((body.takes || []).map((t) => [t.id, t.review]));
+  check('s67e: the list shows each verdict', verdicts[T1] === 'ok' && verdicts[T2] === 'fixed' && verdicts[T3] === 'unusable', JSON.stringify(verdicts));
+  r = await call('/api/review/takes/' + T2);
+  body = await r.json();
+  check('s67e: the take comes back with its review', body.review && body.review.verdict === 'fixed' && body.review.text === 'No fever or chills.' && body.review.noisy === true, JSON.stringify(body.review));
+  r = await call('/api/review/takes/' + T2, { method: 'PUT', body: { text: 'No fever or chills. Hello there.', unusable: false, noisy: true } });
+  body = await r.json();
+  check('s67e: re-reviewing replaces the review', body.review && body.review.verdict === 'ok' && JSON.parse(bucket.objs.get('reviews/' + T2 + '.json').buf.toString()).verdict === 'ok', JSON.stringify(body));
+
+  // (e2) what is refused
+  const nObjs = bucket.objs.size;
+  check('s67e2: a review of a take that does not exist -> 404', (await call('/api/review/takes/' + hex67('ghost'), { method: 'PUT', body: { text: 'x' } })).status === 404);
+  check('s67e2: a body that is not JSON -> 400', (await call('/api/review/takes/' + T1, { method: 'PUT', body: '{nope' })).status === 400);
+  check('s67e2: a text that is not a string -> 400', (await call('/api/review/takes/' + T1, { method: 'PUT', body: { text: 42 } })).status === 400);
+  check('s67e2: an oversized review -> 413', (await call('/api/review/takes/' + T1, { method: 'PUT', body: { text: 'x'.repeat(70000) } })).status === 413);
+  check('s67e2: no access code, no write', (await call('/api/review/takes/' + T1, { method: 'PUT', code: null, body: { text: 'hacked' } })).status === 401);
+  check('s67e2: ...and nothing refused wrote anything', bucket.objs.size === nObjs && JSON.parse(bucket.objs.get('reviews/' + T1 + '.json').buf.toString()).text === 'Chest pain for 2 days.');
+
+  // (f) the page itself, wired to the real handler
+  const bucketF = mkBucket67();
+  await seedTake(bucketF, T1, { saved_at: '2026-12-05T10:01:00.000Z', rec_ms: 2300, provider: 'elevenlabs', model: 'scribe_v2_medical', text: 'Chest pain for 2 days.', words: [w67('Chest', 0.1, 0.4), w67('pain', 0.45, 0.7)] });
+  await seedTake(bucketF, T2, {
+    saved_at: '2026-12-05T10:03:00.000Z', rec_ms: 3100, provider: 'elevenlabs', model: 'scribe_v2_medical', text: 'No fever or chills. Hello there.',
+    words: [w67('No', 0.1, 0.3), w67('fever', 0.3, 0.6), w67('or', 0.6, 0.7), w67('chills.', 0.7, 1.1), w67('Hello', 1.5, 1.8, 'speaker_1'), w67('there.', 1.8, 2.1, 'speaker_1')],
+  });
+  await seedTake(bucketF, T3, { saved_at: '2026-12-05T10:05:00.000Z', rec_ms: 1200, provider: 'scribe_v3', model: 'scribe_v3', ext: 'mp4', type: 'audio/mp4', text: 'Ankle swelling.', words: [w67('Ankle', 0.1, 0.5)] });
+  const envF = { ELEVENLABS_API_KEY: 'srv-key', APP_PASSPHRASE: 'sesame', TAKES: bucketF };
+  const reviewOf = (id) => { const o = bucketF.objs.get('reviews/' + id + '.json'); return o ? JSON.parse(o.buf.toString()) : null; };
+  const mkPage = (stored) => {
+    const calls = [];
+    const dom = new JSDOM(pageHtml, {
+      runScripts: 'dangerously', url: 'https://dictation.test/review',
+      beforeParse(win) {
+        if (stored !== undefined) win.localStorage.setItem('scribe_v2_passphrase_v9', stored);
+        win.URL.createObjectURL = () => 'blob:take-' + calls.length; win.URL.revokeObjectURL = () => {};
+        win.HTMLMediaElement.prototype.play = function () { this._played = (this._played || 0) + 1; return Promise.resolve(); };
+        win.HTMLMediaElement.prototype.pause = function () {};
+        win.fetch = (url, init = {}) => {
+          calls.push({ url: String(url), method: init.method || 'GET', auth: init.headers && (init.headers['x-app-auth'] || (init.headers.get && init.headers.get('x-app-auth'))) });
+          return worker.default.fetch(new Request(new URL(String(url), 'https://dictation.test/').href, { method: init.method || 'GET', headers: init.headers, body: init.body }), envF, ctx);
+        };
+      },
+    });
+    return { dom, doc: dom.window.document, win: dom.window, calls };
+  };
+  const waitFor = async (fn, ms = 2000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (fn()) return true; await sleep(10); } return fn(); };
+  const P = mkPage('sesame');
+  const tx = () => P.doc.getElementById('text');
+  await waitFor(() => tx() && tx().value === 'Ankle swelling.');
+  check('s67f: the page opens on the NEWEST take to review, with its text', tx() && tx().value === 'Ankle swelling.', tx() && JSON.stringify(tx().value));
+  check('s67f: ...says how many are left', /3 to review/.test(P.doc.getElementById('progress').textContent), P.doc.getElementById('progress').textContent);
+  check('s67f: ...plays its audio', await waitFor(() => /^blob:/.test(P.doc.getElementById('player').src) && P.doc.getElementById('player')._played >= 1), P.doc.getElementById('player').src);
+  check('s67f: ...and sends the saved access code in a header, never the URL', P.calls.length > 0 && P.calls.every((c) => c.auth === 'sesame' && !/sesame/.test(c.url)), JSON.stringify(P.calls));
+  tx().dispatchEvent(new P.win.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  await waitFor(() => reviewOf(T3) && tx().value === 'No fever or chills. Hello there.');
+  check('s67f: Enter on an unchanged text saves it as CORRECT', reviewOf(T3) && reviewOf(T3).verdict === 'ok' && reviewOf(T3).text === 'Ankle swelling.', JSON.stringify(reviewOf(T3)));
+  check('s67f: ...and moves to the next take', tx().value === 'No fever or chills. Hello there.', JSON.stringify(tx().value));
+  check('s67f: a take with two voices names the other one', /Hello there/.test(P.doc.getElementById('voices').textContent) && !P.doc.getElementById('voices').hidden, P.doc.getElementById('voices').textContent);
+  tx().value = 'No fever or chills.';
+  tx().dispatchEvent(new P.win.Event('input', { bubbles: true }));
+  P.doc.getElementById('noisy').click();
+  tx().dispatchEvent(new P.win.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  await waitFor(() => reviewOf(T2) && tx().value === 'Chest pain for 2 days.');
+  check('s67f: an edited text is saved as FIXED, with Noisy', reviewOf(T2) && reviewOf(T2).verdict === 'fixed' && reviewOf(T2).text === 'No fever or chills.' && reviewOf(T2).noisy === true, JSON.stringify(reviewOf(T2)));
+  check('s67f: Noisy does not carry over to the next take', P.doc.getElementById('noisy').checked === false);
+  check('s67f: one take with one voice shows no voices line', P.doc.getElementById('voices').hidden === true, P.doc.getElementById('voices').textContent);
+  P.doc.getElementById('unusableBtn').click();
+  await waitFor(() => reviewOf(T1) && /caught up/i.test(P.doc.getElementById('progress').textContent));
+  check('s67f: Unusable saves no reference', reviewOf(T1) && reviewOf(T1).verdict === 'unusable' && reviewOf(T1).text === null, JSON.stringify(reviewOf(T1)));
+  check('s67f: after the last take it says so', /caught up/i.test(P.doc.getElementById('progress').textContent), P.doc.getElementById('progress').textContent);
+  const filter = P.doc.getElementById('filter');
+  filter.value = 'all';
+  filter.dispatchEvent(new P.win.Event('change', { bubbles: true }));
+  await waitFor(() => tx().value === 'Ankle swelling.' && /correct/i.test(P.doc.getElementById('reviewed').textContent));
+  check('s67f: "All" brings reviewed takes back, newest first, with their verdict', tx().value === 'Ankle swelling.' && /correct/i.test(P.doc.getElementById('reviewed').textContent), tx().value + ' | ' + P.doc.getElementById('reviewed').textContent);
+  P.doc.getElementById('skipBtn').click();
+  await waitFor(() => tx().value === 'No fever or chills.');
+  check('s67f: ...a fixed take shows YOUR text, not the service\'s', tx().value === 'No fever or chills.' && /fixed/i.test(P.doc.getElementById('reviewed').textContent), tx().value + ' | ' + P.doc.getElementById('reviewed').textContent);
+  P.doc.getElementById('prevBtn').click();
+  await waitFor(() => tx().value === 'Ankle swelling.');
+  check('s67f: Back returns to the previous take', tx().value === 'Ankle swelling.', tx().value);
+  P.dom.window.close();
+
+  // (g) no saved code: the page asks, says a wrong one, loads with the right one
+  const Q = mkPage(undefined);
+  await sleep(100);
+  const codeBox = Q.doc.getElementById('codeBox');
+  check('s67g: with no saved access code the page asks for it', codeBox && !codeBox.hidden, codeBox && codeBox.outerHTML.slice(0, 120));
+  check('s67g: ...and asks the server for nothing first', Q.calls.length === 0, JSON.stringify(Q.calls));
+  Q.doc.getElementById('code').value = 'wrong';
+  Q.doc.getElementById('codeBtn').click();
+  await waitFor(() => /access code/i.test(Q.doc.getElementById('codeErr').textContent));
+  check('s67g: a wrong code is said', /access code/i.test(Q.doc.getElementById('codeErr').textContent) && !codeBox.hidden, Q.doc.getElementById('codeErr').textContent);
+  Q.doc.getElementById('code').value = 'sesame';
+  Q.doc.getElementById('codeBtn').click();
+  await waitFor(() => codeBox.hidden && /caught up/i.test(Q.doc.getElementById('progress').textContent));
+  check('s67g: the right code loads the takes (all reviewed here)', codeBox.hidden && /caught up/i.test(Q.doc.getElementById('progress').textContent), Q.doc.getElementById('progress').textContent);
+  check('s67g: ...and the page never writes the app\'s saved code', Q.win.localStorage.getItem('scribe_v2_passphrase_v9') === null);
+  Q.dom.window.close();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 68. [DATA] tools/export-dataset.mjs turns the bucket (a local copy: takes/ +
+//     reviews/) into a training folder: only proofread, usable takes go into
+//     data/ with YOUR text as the label; every take is listed with its status;
+//     the summary scores each service's raw text against your text.
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('--- scenario 68: exporting the dataset ---');
+{
+  const { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync } = await import('fs');
+  const { tmpdir } = await import('os');
+  const { spawnSync } = await import('child_process');
+  const script = join(here, '..', 'tools', 'export-dataset.mjs');
+  const root = mkdtempSync(join(tmpdir(), 'eleven-export-'));
+  const src = join(root, 'bucket');
+  mkdirSync(join(src, 'takes'), { recursive: true });
+  mkdirSync(join(src, 'reviews'), { recursive: true });
+  const id = (s) => createHash('sha256').update(s).digest('hex');
+  const A = id('a'), B = id('b'), C = id('c'), D = id('d');
+  const take = (h, o) => {
+    writeFileSync(join(src, 'takes', h + '.webm'), 'AUDIO-' + h);
+    writeFileSync(join(src, 'takes', h + '.json'), JSON.stringify({
+      v: 1, saved_at: o.at, audio_file: h + '.webm', audio_sha256: h, audio_type: 'audio/webm;codecs=opus', rec_ms: o.rec_ms, ok: true,
+      provider: o.provider, model: o.model, text: o.text, surface: 'desktop',
+      answer: { text: o.text, words: (o.speakers || ['speaker_0']).map((s, i) => ({ text: 'w' + i, start: i, end: i + 0.5, type: 'word', speaker_id: s })) },
+    }));
+  };
+  const review = (h, o) => writeFileSync(join(src, 'reviews', h + '.json'), JSON.stringify(Object.assign({ v: 1, id: h, reviewed_at: '2026-12-07T12:00:00.000Z' }, o)));
+  take(A, { at: '2026-12-05T10:00:00.000Z', rec_ms: 2000, provider: 'elevenlabs', model: 'scribe_v2_medical', text: 'Chest pain for two days.' });
+  take(B, { at: '2026-12-05T11:00:00.000Z', rec_ms: 3000, provider: 'elevenlabs', model: 'scribe_v2_medical', text: 'Patient has hematuria.', speakers: ['speaker_0', 'speaker_1'] });
+  take(C, { at: '2026-12-05T12:00:00.000Z', rec_ms: 1500, provider: 'scribe_v3', model: 'scribe_v3', text: 'Hmm.' });
+  take(D, { at: '2026-12-05T13:00:00.000Z', rec_ms: 4000, provider: 'scribe_v3', model: 'scribe_v3', text: 'Not reviewed yet.' });
+  review(A, { verdict: 'ok', text: 'Chest pain for two days.', raw_text: 'Chest pain for two days.', noisy: false });
+  review(B, { verdict: 'fixed', text: 'Patient has hematochezia.', raw_text: 'Patient has hematuria.', noisy: true });
+  review(C, { verdict: 'unusable', text: null, raw_text: 'Hmm.', noisy: false });
+  const out = join(root, 'out');
+  const run = spawnSync(process.execPath, [script, '--from', src, '--out', out, '--no-convert'], { encoding: 'utf8' });
+  check('s68a: the export runs from a local copy of the bucket', run.status === 0, (run.stderr || run.error || '').toString().slice(0, 400));
+  const lines = (f) => existsSync(f) ? readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+  const meta = lines(join(out, 'data', 'metadata.jsonl'));
+  check('s68a: data/ holds only the proofread, usable takes (oldest first)', meta.length === 2 && meta[0].id === A && meta[1].id === B, JSON.stringify(meta.map((m) => m.id)));
+  check('s68a: ...labelled with YOUR text, the raw guess beside it',
+    meta[1] && meta[1].text === 'Patient has hematochezia.' && meta[1].raw_text === 'Patient has hematuria.' && meta[1].verdict === 'fixed' && meta[1].noisy === true &&
+    meta[1].model === 'scribe_v2_medical' && meta[1].duration_s === 3 && meta[1].speakers === 2, JSON.stringify(meta[1]));
+  check('s68a: ...each pointing at its audio inside data/', meta.every((m) => existsSync(join(out, 'data', m.file_name)) && m.file_name === 'audio/' + m.id + '.webm' && readFileSync(join(out, 'data', m.file_name), 'utf8') === 'AUDIO-' + m.id), JSON.stringify(meta.map((m) => m.file_name)));
+  const all = lines(join(out, 'all_takes.jsonl'));
+  const status = Object.fromEntries(all.map((t) => [t.id, t.status]));
+  check('s68b: every take is listed with its status', all.length === 4 && status[A] === 'ok' && status[B] === 'fixed' && status[C] === 'unusable' && status[D] === 'to_review', JSON.stringify(status));
+  check('s68b: ...and every recording is copied as recorded', readdirSync(join(out, 'original')).sort().join(',') === [A, B, C, D].map((h) => h + '.webm').sort().join(','), readdirSync(join(out, 'original')).join(','));
+  const summary = existsSync(join(out, 'summary.txt')) ? readFileSync(join(out, 'summary.txt'), 'utf8') : '';
+  // v2 Medical: "chest pain for two days" (5 words, 0 errors) + "patient has hematochezia" (3 words, 1 substitution) = 1/8
+  check('s68c: the summary scores Scribe v2 Medical against your text (1 error in 8 words)', /Scribe v2 Medical[^\n]*2 takes[^\n]*12\.5%/.test(summary), summary);
+  check('s68c: ...and counts what is left to proofread', /1 to review/.test(summary) && /1 unusable/.test(summary), summary);
+  const again = spawnSync(process.execPath, [script, '--from', src, '--out', out, '--no-convert'], { encoding: 'utf8' });
+  check('s68d: a second export over the same folder gives the same dataset', again.status === 0 && lines(join(out, 'data', 'metadata.jsonl')).length === 2 && lines(join(out, 'all_takes.jsonl')).length === 4, (again.stderr || '').slice(0, 300));
+  const bad = spawnSync(process.execPath, [script, '--from', join(root, 'nowhere'), '--out', join(root, 'out2'), '--no-convert'], { encoding: 'utf8' });
+  check('s68d: a folder with no takes/ fails loud', bad.status !== 0 && /takes/.test(bad.stderr), bad.status + ' ' + bad.stderr);
+
+  // With ffmpeg, the labelled audio is converted to 16 kHz mono WAV
+  const ff = spawnSync('ffmpeg', ['-version'], { encoding: 'utf8' });
+  if (ff.status === 0) {
+    const src2 = join(root, 'bucket2');
+    mkdirSync(join(src2, 'takes'), { recursive: true });
+    mkdirSync(join(src2, 'reviews'), { recursive: true });
+    const E = id('e');
+    const gen = spawnSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1:sample_rate=48000', '-ac', '2', '-c:a', 'libopus', join(src2, 'takes', E + '.webm')], { encoding: 'utf8' });
+    writeFileSync(join(src2, 'takes', E + '.json'), JSON.stringify({ v: 1, saved_at: '2026-12-05T10:00:00.000Z', audio_file: E + '.webm', audio_sha256: E, rec_ms: 1000, ok: true, provider: 'elevenlabs', model: 'scribe_v2_medical', text: 'Tone.', answer: { text: 'Tone.', words: [] } }));
+    writeFileSync(join(src2, 'reviews', E + '.json'), JSON.stringify({ v: 1, id: E, verdict: 'ok', text: 'Tone.', raw_text: 'Tone.', noisy: false }));
+    const out2 = join(root, 'out-wav');
+    const conv = spawnSync(process.execPath, [script, '--from', src2, '--out', out2], { encoding: 'utf8' });
+    const m2 = lines(join(out2, 'data', 'metadata.jsonl'));
+    const wav = m2[0] && existsSync(join(out2, 'data', m2[0].file_name)) ? readFileSync(join(out2, 'data', m2[0].file_name)) : null;
+    check('s68e: with ffmpeg the labelled audio is 16 kHz mono WAV',
+      gen.status === 0 && conv.status === 0 && m2[0] && m2[0].file_name === 'audio/' + E + '.wav' && wav && wav.toString('ascii', 0, 4) === 'RIFF' && wav.readUInt16LE(22) === 1 && wav.readUInt32LE(24) === 16000,
+      (gen.stderr || '') + ' | ' + (conv.stderr || '').slice(0, 300) + ' | ' + JSON.stringify(m2[0]));
+  } else {
+    console.log('SKIP - s68e: ffmpeg is not installed here');
+  }
+}
+
 console.log(failures === 0 ? 'ALL SCENARIOS PASSED' : failures + ' FAILURES');
 process.exit(failures ? 1 : 0);

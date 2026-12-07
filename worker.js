@@ -1,4 +1,5 @@
 import { KEYTERM_PRESETS } from './keyterms.js';
+import { REVIEW_HTML } from './review.js';
 
 // Durable Object: one room per session code. The Worker posts transcript events
 // here (fire-and-forget); desktop listeners receive them over a WebSocket.
@@ -249,6 +250,16 @@ export default {
     // Mistake / missed-word reports (stored in D1, read from any device).
     if (url.pathname === "/api/report" || url.pathname === "/api/reports" || url.pathname.startsWith("/api/reports/")) {
       return handleReports(request, env, url);
+    }
+
+    // Proofreading the saved takes (2026-12-07): the page, and its API.
+    if (url.pathname === "/review") {
+      return new Response(REVIEW_HTML, {
+        headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+      });
+    }
+    if (url.pathname === "/api/review/takes" || url.pathname.startsWith("/api/review/takes/")) {
+      return handleReview(request, env, url);
     }
 
     if (url.pathname === "/" || url.pathname === "/index.html") {
@@ -1589,9 +1600,12 @@ function reportStr(v, max) {
   return t ? t.slice(0, max) : null;
 }
 
-async function handleReports(request, env, url) {
+// The access code in the x-app-auth header (constant-time), for the owner's
+// own data routes (reports, proofreading). Returns the refusal, or null to go
+// on. A failed try spends the same per-IP fail budget as the phone link.
+async function accessCodeRefusal(request, env, noCodeMsg) {
   const pass = ((env && env.APP_PASSPHRASE) || "").trim();
-  if (!pass) return json({ error: "Reports need the shared access code, and this server has none." }, 403);
+  if (!pass) return json({ error: noCodeMsg }, 403);
   const ip = request.headers.get("cf-connecting-ip") || "?";
   const given = String(request.headers.get("x-app-auth") || "").trim();
   if (!given || !safeEqual(given, pass)) {
@@ -1602,6 +1616,12 @@ async function handleReports(request, env, url) {
     }
     return json({ error: "Invalid or missing access code." }, 401);
   }
+  return null;
+}
+
+async function handleReports(request, env, url) {
+  const refused = await accessCodeRefusal(request, env, "Reports need the shared access code, and this server has none.");
+  if (refused) return refused;
   const db = env && env.REPORTS_DB;
   if (!db || typeof db.prepare !== "function") {
     return json({ error: "Report storage is not set up on the server." }, 503);
@@ -1653,6 +1673,146 @@ async function handleReports(request, env, url) {
     return json({ error: "Not found" }, 404);
   } catch (e) {
     return json({ error: "Report storage failed: " + String((e && e.message) || e).slice(0, 200) }, 500);
+  }
+}
+
+// ───── Proofreading the saved takes (2026-12-07) ─────
+// The owner listens to each saved take (/review) and confirms or fixes its
+// transcript; the corrected text is the reference a training or A/B dataset is
+// built on (tools/export-dataset.mjs). Rules, do not weaken any:
+//   - The access code gates every verb (accessCodeRefusal); a BYO deploy has
+//     none, so it has no review either.
+//   - A review is its own object, reviews/<sha>.json, written ONLY here. The
+//     saved take (takes/<sha>.*) is read, never written, so a re-save of the
+//     same recording can never erase a review, and a review can never change
+//     what the service wrote.
+//   - The verdict is decided here, not by the page: the text as the service
+//     wrote it (whitespace aside) is "ok", anything else "fixed"; "unusable"
+//     keeps no reference text.
+//   - The Worker never logs a URL, header or body (PHI).
+const REVIEW_MAX_BYTES = 64 * 1024;
+const REVIEW_ID_RE = /^[0-9a-f]{64}$/;
+const REVIEW_AUDIO_FILE_RE = /^[0-9a-f]{64}\.(webm|mp4|ogg)$/;
+
+async function r2ListAll(bucket, prefix, include) {
+  const out = [];
+  let cursor;
+  for (let page = 0; page < 500; page++) {
+    const res = await bucket.list(Object.assign({ prefix, limit: 1000 }, cursor ? { cursor } : {}, include ? { include } : {}));
+    out.push(...((res && res.objects) || []));
+    if (!res || !res.truncated || !res.cursor) break;
+    cursor = res.cursor;
+  }
+  return out;
+}
+
+function reviewTidy(t) {
+  return String(t || "").replace(/\s+/g, " ").trim();
+}
+
+async function readJsonObject(bucket, key) {
+  const o = await bucket.get(key);
+  if (!o) return null;
+  return JSON.parse(await o.text());
+}
+
+async function handleReview(request, env, url) {
+  const refused = await accessCodeRefusal(request, env, "Proofreading needs the shared access code, and this server has none.");
+  if (refused) return refused;
+  const bucket = env && env.TAKES;
+  if (!bucket || typeof bucket.list !== "function" || typeof bucket.get !== "function") {
+    return json({ error: "Saved takes are not set up on the server." }, 503);
+  }
+  try {
+    const rest = url.pathname.slice("/api/review/takes".length);
+    if (rest === "" || rest === "/") {
+      if (request.method !== "GET") return json({ error: "Expected GET" }, 405);
+      const takes = (await r2ListAll(bucket, "takes/")).filter((o) => /\.json$/.test(o.key));
+      const reviews = await r2ListAll(bucket, "reviews/", ["customMetadata"]);
+      const verdictOf = new Map();
+      for (const o of reviews) {
+        const id = o.key.slice("reviews/".length).replace(/\.json$/, "");
+        let v = o.customMetadata && o.customMetadata.verdict;
+        if (!v) { try { v = ((await readJsonObject(bucket, o.key)) || {}).verdict; } catch {} }
+        if (v === "ok" || v === "fixed" || v === "unusable") verdictOf.set(id, v);
+      }
+      const at = (o) => (o.uploaded instanceof Date ? o.uploaded.getTime() : Date.parse(o.uploaded)) || 0;
+      takes.sort((a, b) => at(b) - at(a) || (a.key < b.key ? 1 : -1));
+      return json({
+        takes: takes.map((o) => {
+          const id = o.key.slice("takes/".length).replace(/\.json$/, "");
+          return { id, saved_at: at(o) ? new Date(at(o)).toISOString() : null, review: verdictOf.get(id) || null };
+        }),
+      });
+    }
+    const m = /^\/([^/]+)(\/audio)?$/.exec(rest);
+    if (!m) return json({ error: "Not found" }, 404);
+    let id = "";
+    try { id = decodeURIComponent(m[1]); } catch { id = ""; }
+    if (!REVIEW_ID_RE.test(id)) return json({ error: "That is not a saved take's id." }, 400);
+    const wantAudio = Boolean(m[2]);
+
+    if (request.method === "PUT" && !wantAudio) {
+      const raw = await request.text();
+      if (raw.length > REVIEW_MAX_BYTES) return json({ error: "Review too large." }, 413);
+      let r;
+      try { r = JSON.parse(raw); } catch { return json({ error: "Review is not valid JSON." }, 400); }
+      if (!r || typeof r !== "object") return json({ error: "Review is not valid JSON." }, 400);
+      const unusable = r.unusable === true;
+      if (!unusable && typeof r.text !== "string") return json({ error: "Say what was said (text), or mark it unusable." }, 400);
+      const take = await readJsonObject(bucket, "takes/" + id + ".json");
+      if (!take) return json({ error: "No saved take with that id." }, 404);
+      const rawText = reviewTidy(take.text);
+      const text = unusable ? null : reviewTidy(r.text);
+      const review = {
+        v: 1,
+        id,
+        verdict: unusable ? "unusable" : (text === rawText ? "ok" : "fixed"),
+        text,
+        raw_text: rawText,
+        provider: take.provider || null,
+        model: take.model || null,
+        noisy: r.noisy === true,
+        reviewed_at: new Date().toISOString(),
+      };
+      await bucket.put("reviews/" + id + ".json", JSON.stringify(review), {
+        httpMetadata: { contentType: "application/json" },
+        customMetadata: { verdict: review.verdict },
+      });
+      return json({ ok: true, review });
+    }
+    if (request.method !== "GET") return json({ error: "Expected GET or PUT" }, 405);
+
+    const take = await readJsonObject(bucket, "takes/" + id + ".json");
+    if (!take) return json({ error: "No saved take with that id." }, 404);
+    if (wantAudio) {
+      const file = String(take.audio_file || "");
+      if (!REVIEW_AUDIO_FILE_RE.test(file) || file.slice(0, 64) !== id) return json({ error: "The take names no audio file." }, 404);
+      const a = await bucket.get("takes/" + file);
+      if (!a) return json({ error: "The take's audio is missing." }, 404);
+      const type = take.audio_type || (a.httpMetadata && a.httpMetadata.contentType) || "application/octet-stream";
+      return new Response(a.body, { headers: { "content-type": type, "cache-control": "no-store" } });
+    }
+    let review = null;
+    try { review = await readJsonObject(bucket, "reviews/" + id + ".json"); } catch { review = null; }
+    const words = ((take.answer && Array.isArray(take.answer.words)) ? take.answer.words : [])
+      .filter((w) => w && w.type !== "spacing" && w.type !== "audio_event" && typeof w.text === "string")
+      .map((w) => ({ text: w.text, start: w.start, end: w.end, speaker_id: w.speaker_id || null }));
+    return json({
+      id,
+      saved_at: take.saved_at || null,
+      rec_ms: take.rec_ms || null,
+      ok: take.ok !== false,
+      error: take.error || null,
+      provider: take.provider || null,
+      model: take.model || null,
+      text: take.text == null ? "" : String(take.text),
+      words,
+      audio_type: take.audio_type || null,
+      review,
+    });
+  } catch (e) {
+    return json({ error: "Saved takes could not be read: " + String((e && e.message) || e).slice(0, 200) }, 500);
   }
 }
 
@@ -1951,6 +2111,7 @@ const INDEX_HTML = `<!doctype html>
     #pairPhoneBtn.linkdown { color: var(--danger); border-color: var(--danger); }
 
     .hint { color: var(--muted); font-size: 12.5px; margin-top: 6px; }
+    .hint a { color: var(--accent); }
     .history-item { border-top: 1px solid var(--line); padding: 12px 0; }
     .history-meta { color: var(--muted); font-size: 12px; margin-bottom: 6px; }
     .history-text { white-space: pre-wrap; font-size: 14px; }
@@ -2539,6 +2700,7 @@ right lower quadrant"></textarea>
             <input type="checkbox" id="saveTakes" checked />
             <span>Save my dictations to the cloud for analysis<small class="hint">On by default. The recording and the service's raw text, kept on the server (access code only).</small></span>
           </label>
+          <div class="hint"><a href="/review" target="_blank" rel="noopener">Proofread the saved takes</a> &mdash; confirm or fix each one's text, for a dataset.</div>
           <label class="checkbox">
             <input type="checkbox" id="streamUpload" />
             <span>Upload while you dictate<small class="hint">Off by default. Chrome and Edge only; a streamed take that hangs is not sent again.</small></span>

@@ -254,8 +254,12 @@ export default {
 
     // Proofreading the saved takes (2026-12-07): the page, and its API.
     if (url.pathname === "/review") {
+      // Another site must not frame it (a hidden frame could click Unusable).
       return new Response(REVIEW_HTML, {
-        headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+        headers: {
+          "content-type": "text/html; charset=utf-8", "cache-control": "no-store",
+          "content-security-policy": "frame-ancestors 'none'", "x-frame-options": "DENY", "x-content-type-options": "nosniff",
+        },
       });
     }
     if (url.pathname === "/api/review/takes" || url.pathname.startsWith("/api/review/takes/")) {
@@ -1601,19 +1605,31 @@ function reportStr(v, max) {
 }
 
 // The access code in the x-app-auth header (constant-time), for the owner's
-// own data routes (reports, proofreading). Returns the refusal, or null to go
-// on. A failed try spends the same per-IP fail budget as the phone link.
+// own data routes (reports, proofreading — every saved recording and its
+// text). Returns the refusal, or null to go on. The same per-IP budgets as the
+// phone link, with one difference: an address that has spent its fail budget
+// is refused OUTRIGHT for the rest of the window, the right code included. A
+// 429 for a wrong guess beside a 200 for the right one would only tell a
+// guesser when to stop. The owner never fails the check, so never meets it.
 async function accessCodeRefusal(request, env, noCodeMsg) {
   const pass = ((env && env.APP_PASSPHRASE) || "").trim();
   if (!pass) return json({ error: noCodeMsg }, 403);
   const ip = request.headers.get("cf-connecting-ip") || "?";
+  if (await overGlobalRateLimit(env && env.SESSION_RL, ip)) return rateLimited429();
+  const bucket = linkRateBucket(ip);
+  bucket.total++;
+  if (bucket.total > LINK_RL_MAX_PER_IP || bucket.fails > LINK_RL_FAILS_PER_IP) return rateLimited429();
   const given = String(request.headers.get("x-app-auth") || "").trim();
   if (!given || !safeEqual(given, pass)) {
-    const bucket = linkRateBucket(ip);
     bucket.fails++;
-    if (await overGlobalRateLimit(env && env.SESSION_FAIL_RL, ip) || bucket.fails > LINK_RL_FAILS_PER_IP) {
+    if (await overGlobalRateLimit(env && env.SESSION_FAIL_RL, ip)) {
+      // The global count is over (guesses spread across isolates): lock this
+      // isolate's door too, since the global limiter cannot be asked again
+      // without spending another try.
+      bucket.fails = Math.max(bucket.fails, LINK_RL_FAILS_PER_IP + 1);
       return rateLimited429();
     }
+    if (bucket.fails > LINK_RL_FAILS_PER_IP) return rateLimited429();
     return json({ error: "Invalid or missing access code." }, 401);
   }
   return null;
@@ -1759,7 +1775,9 @@ async function handleReview(request, env, url) {
       try { r = JSON.parse(raw); } catch { return json({ error: "Review is not valid JSON." }, 400); }
       if (!r || typeof r !== "object") return json({ error: "Review is not valid JSON." }, 400);
       const unusable = r.unusable === true;
-      if (!unusable && typeof r.text !== "string") return json({ error: "Say what was said (text), or mark it unusable." }, 400);
+      // An empty reference would teach a model that speech is silence: a take
+      // with nothing usable to say is unusable, never an empty "correct".
+      if (!unusable && (typeof r.text !== "string" || !reviewTidy(r.text))) return json({ error: "Say what was said (text), or mark it unusable." }, 400);
       const take = await readJsonObject(bucket, "takes/" + id + ".json");
       if (!take) return json({ error: "No saved take with that id." }, 404);
       const rawText = reviewTidy(take.text);
@@ -1790,8 +1808,10 @@ async function handleReview(request, env, url) {
       if (!REVIEW_AUDIO_FILE_RE.test(file) || file.slice(0, 64) !== id) return json({ error: "The take names no audio file." }, 404);
       const a = await bucket.get("takes/" + file);
       if (!a) return json({ error: "The take's audio is missing." }, 404);
-      const type = take.audio_type || (a.httpMetadata && a.httpMetadata.contentType) || "application/octet-stream";
-      return new Response(a.body, { headers: { "content-type": type, "cache-control": "no-store" } });
+      // Typed from the file's own name (the container archiveTake read from the
+      // bytes), never the label the client sent, and never sniffed.
+      const type = "audio/" + file.slice(65);
+      return new Response(a.body, { headers: { "content-type": type, "cache-control": "no-store", "x-content-type-options": "nosniff" } });
     }
     let review = null;
     try { review = await readJsonObject(bucket, "reviews/" + id + ".json"); } catch { review = null; }

@@ -54,6 +54,7 @@ export const REVIEW_HTML = `<!doctype html>
     button.primary { background: var(--ok); border-color: var(--ok); color: #0d1a12; font-weight: 600; }
     button.bad { color: var(--danger); }
     button:disabled { opacity: 0.5; cursor: default; }
+    button.primary:disabled { background: var(--raised); border-color: var(--line); color: var(--muted); font-weight: 400; }
     .hint { margin-top: 12px; font-size: 13px; color: var(--muted); }
     #status { min-height: 1.4em; margin-top: 8px; }
     #status.err { color: var(--danger); }
@@ -124,6 +125,7 @@ export const REVIEW_HTML = `<!doctype html>
   var cur = null;      // the take on screen
   var showSeq = 0;     // a later show() wins over an earlier one still loading
   var busy = false;
+  var audioFor = null; // the id whose recording is in the player
   var note = "";       // shown once after a save
   var details = {};
   var audioUrls = {};
@@ -226,9 +228,25 @@ export const REVIEW_HTML = `<!doctype html>
     try { return new Date(iso).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }); }
     catch (e) { return iso || ""; }
   }
-  function updateSaveLabel() {
+  // A text is confirmed only beside its own recording, and never empty (a
+  // take with nothing usable to say is Unusable). Unusable needs no audio: a
+  // recording that cannot be loaded is one way a take is unusable.
+  function syncButtons() {
+    var empty = !tidy($("text").value);
     var edited = cur && tidy($("text").value) !== tidy(cur.text);
-    $("saveBtn").textContent = edited ? "Save my fix \\u2014 next" : "Correct \\u2014 next";
+    $("saveBtn").textContent = empty ? "Type what was said" : (edited ? "Save my fix \\u2014 next" : "Correct \\u2014 next");
+    $("saveBtn").disabled = busy || !cur || audioFor !== cur.id || empty;
+    $("unusableBtn").disabled = busy || !cur;
+    $("skipBtn").disabled = busy;
+    $("filter").disabled = busy;
+  }
+  function clearPlayer() {
+    var p = $("player");
+    audioFor = null;
+    findingLength = false;
+    try { p.pause(); } catch (e) {}
+    p.removeAttribute("src");
+    try { p.load(); } catch (e) {}
   }
   // The box grows with the text, so a long take is never cut off (the phone).
   function fitText() {
@@ -253,10 +271,11 @@ export const REVIEW_HTML = `<!doctype html>
   async function show(i) {
     var seq = ++showSeq;
     // Nothing can be saved until this take is on screen: an Enter pressed
-    // while it loads must not save the previous take again.
+    // while it loads must not save the previous take again, and the previous
+    // take's recording must not play beside this take's text.
     cur = null;
-    $("saveBtn").disabled = true;
-    $("unusableBtn").disabled = true;
+    clearPlayer();
+    syncButtons();
     if (i < 0) i = 0;
     pos = i;
     renderProgress();
@@ -290,9 +309,7 @@ export const REVIEW_HTML = `<!doctype html>
     var v = otherVoices(d.words);
     $("voices").hidden = !v;
     $("voices").textContent = v ? "Another voice was heard: " + v + ". Keep only your own words." : "";
-    updateSaveLabel();
-    $("saveBtn").disabled = false;
-    $("unusableBtn").disabled = false;
+    syncButtons();
     $("prevBtn").disabled = i === 0;
     setStatus(note, note ? "ok" : "");
     note = "";
@@ -303,23 +320,25 @@ export const REVIEW_HTML = `<!doctype html>
       var p = $("player");
       findingLength = false;
       p.src = url;
+      audioFor = id;
+      syncButtons();
       var played = p.play();
       if (played && played.catch) played.catch(function () {});
     } catch (e) {
-      if (seq === showSeq) setStatus("Could not load the audio \\u2014 " + (e && e.message), "err");
+      if (seq === showSeq) setStatus("Could not load the audio (" + (e && e.message) + "), so this text cannot be confirmed. Skip it, or mark it Unusable if the recording is lost.", "err");
     }
     prefetch(i + 1);
   }
 
-  function setButtons(on) {
-    ["saveBtn", "unusableBtn", "skipBtn"].forEach(function (b) { $(b).disabled = !on; });
-  }
-
   async function save(unusable) {
     if (!cur || busy) return;
+    if (!unusable) {
+      if (audioFor !== cur.id) return; // still loading its recording, or it would not load
+      if (!tidy($("text").value)) { setStatus("Type what was said, or mark it Unusable.", "err"); return; }
+    }
     var id = cur.id;
     busy = true;
-    setButtons(false);
+    syncButtons();
     setStatus("Saving\\u2026");
     var r, b = {};
     try {
@@ -329,26 +348,29 @@ export const REVIEW_HTML = `<!doctype html>
       });
       try { b = await r.json(); } catch (e) { b = {}; }
     } catch (e) {
-      busy = false; setButtons(true);
+      busy = false; syncButtons();
       setStatus("NOT saved \\u2014 could not reach the server (" + (e && e.message) + "). Your text is still in the box.", "err");
       return;
     }
     busy = false;
-    setButtons(true);
+    syncButtons();
     if (r.status === 401) { showCode("That access code was not accepted."); return; }
     if (!r.ok || !b.review) { setStatus("NOT saved \\u2014 " + (b.error || ("HTTP " + r.status)), "err"); return; }
     if (details[id]) details[id].review = b.review;
     takes.forEach(function (t) { if (t.id === id) t.review = b.review.verdict; });
     note = "Saved as " + (VERDICT[b.review.verdict] || b.review.verdict) + ".";
-    if (filter === "todo") { queue.splice(pos, 1); show(pos); }
-    else show(pos + 1);
+    // Found by its id: where the take saved was, whatever moved meanwhile.
+    var at = queue.indexOf(id);
+    if (at < 0) at = pos;
+    else if (filter === "todo") { queue.splice(at, 1); show(at); return; }
+    show(at + 1);
   }
 
   $("text").addEventListener("keydown", function (e) {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); save(false); }
-    else if (e.key === "Escape" && cur) { e.preventDefault(); $("text").value = cur.text; updateSaveLabel(); fitText(); }
+    else if (e.key === "Escape" && cur) { e.preventDefault(); $("text").value = cur.text; syncButtons(); fitText(); }
   });
-  $("text").addEventListener("input", function () { updateSaveLabel(); fitText(); });
+  $("text").addEventListener("input", function () { syncButtons(); fitText(); });
   $("saveBtn").addEventListener("click", function () { save(false); });
   $("unusableBtn").addEventListener("click", function () { save(true); });
   $("skipBtn").addEventListener("click", function () { if (!busy) show(pos + 1); });
@@ -360,6 +382,8 @@ export const REVIEW_HTML = `<!doctype html>
     if (played && played.catch) played.catch(function () {});
   });
   $("filter").addEventListener("change", function () {
+    // Not while a save is in flight: its answer moves on within this list.
+    if (busy) { $("filter").value = filter; return; }
     filter = $("filter").value;
     buildQueue();
     show(0);

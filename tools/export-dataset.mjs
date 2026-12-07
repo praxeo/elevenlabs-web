@@ -8,7 +8,7 @@
 //       variables CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN, a token that
 //       can read R2), then builds ./dataset
 //   node tools/export-dataset.mjs --from ./eleven-takes --out ./dataset
-//       builds from a copy you already have (rclone copy r2:eleven-takes ./eleven-takes)
+//       builds from a copy you already have (rclone sync r2:eleven-takes ./eleven-takes)
 //
 // Options: --cache DIR   where the download goes (default ./eleven-takes)
 //          --no-convert  keep the recorded webm/mp4 in data/ instead of 16 kHz mono WAV
@@ -22,14 +22,20 @@
 //   all_takes.jsonl       every take with its status (ok / fixed / unusable / to_review)
 //   summary.txt           counts, and how often each service was wrong on the takes you proofread
 //
-// Run it again after more proofreading: the download fetches only what is new,
-// and data/ is rebuilt to match the reviews.
+// Run it again after more proofreading: the download fetches only what is new
+// or changed (by etag), and deletes from the copy what was deleted from the
+// bucket; data/ and original/ are rebuilt to match the takes and reviews.
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 
 const BUCKET = "eleven-takes";
 const KEY_RE = /^(takes|reviews)\/[0-9a-f]{64}\.(json|webm|mp4|ogg)$/;
+const NAME_RE = /^[0-9a-f]{64}\.(json|webm|mp4|ogg)$/;
+const AUDIO_RE = /^[0-9a-f]{64}\.(webm|mp4|ogg)$/;
+const MANIFEST = ".r2-etags.json"; // key -> etag of what this copy holds
+// CLOUDFLARE_API_BASE exists for the tests (a local stand-in for the API).
+const API_BASE = process.env.CLOUDFLARE_API_BASE || "https://api.cloudflare.com/client/v4";
 const SERVICES = [
   [/^scribe_v2_medical$/, "Scribe v2 Medical"],
   [/^scribe_v3$/, "Scribe v3"],
@@ -65,7 +71,7 @@ async function download(dir) {
   if (!account || !token) {
     fail("set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN (a token that can read R2), or pass --from a folder copied with rclone");
   }
-  const base = "https://api.cloudflare.com/client/v4/accounts/" + account + "/r2/buckets/" + BUCKET + "/objects";
+  const base = API_BASE + "/accounts/" + account + "/r2/buckets/" + BUCKET + "/objects";
   const auth = { Authorization: "Bearer " + token };
   const objects = [];
   let cursor = null;
@@ -80,12 +86,15 @@ async function download(dir) {
     if (!info.is_truncated || !info.cursor) break;
     cursor = info.cursor;
   }
-  const todo = objects.filter((o) => {
-    if (!KEY_RE.test(o.key)) return false; // only names we write; never a path we did not expect
+  const ours = objects.filter((o) => KEY_RE.test(o.key)); // only names we write; never a path we did not expect
+  let had = {};
+  try { had = JSON.parse(fs.readFileSync(path.join(dir, MANIFEST), "utf8")) || {}; } catch { had = {}; }
+  // A take's JSON is rewritten whenever the same recording is uploaded again
+  // (a retry, a rescue) and can keep its size, and a review is rewritten in
+  // place: so the etag decides, not the size.
+  const todo = ours.filter((o) => {
     const dest = path.join(dir, o.key);
-    // A saved take never changes once its pair is complete except by a
-    // re-upload (same size); a review is rewritten in place, so always fetched.
-    return o.key.startsWith("reviews/") || !fs.existsSync(dest) || fs.statSync(dest).size !== o.size;
+    return !fs.existsSync(dest) || fs.statSync(dest).size !== o.size || !o.etag || had[o.key] !== o.etag;
   });
   fs.mkdirSync(path.join(dir, "takes"), { recursive: true });
   fs.mkdirSync(path.join(dir, "reviews"), { recursive: true });
@@ -104,7 +113,21 @@ async function download(dir) {
     }
   };
   await Promise.all(Array.from({ length: 8 }, worker));
-  process.stdout.write("Downloaded " + done + " new or changed files (" + objects.length + " in the bucket) into " + dir + "\n");
+  // The copy mirrors the bucket: what was deleted there (a take the owner
+  // removed, PHI included) is deleted here. Only after the WHOLE listing came
+  // back, and only our own file names.
+  const listed = new Set(ours.map((o) => o.key));
+  let removed = 0;
+  for (const sub of ["takes", "reviews"]) {
+    for (const f of fs.readdirSync(path.join(dir, sub))) {
+      if (NAME_RE.test(f) && !listed.has(sub + "/" + f)) { fs.unlinkSync(path.join(dir, sub, f)); removed++; }
+    }
+  }
+  const manifest = {};
+  for (const o of ours) if (o.etag) manifest[o.key] = o.etag;
+  fs.writeFileSync(path.join(dir, MANIFEST), JSON.stringify(manifest));
+  process.stdout.write("Downloaded " + done + " new or changed files (" + objects.length + " in the bucket) into " + dir +
+    (removed ? "; deleted " + removed + " no longer in the bucket" : "") + "\n");
 }
 
 // ── Scoring: word error rate of the service's text against yours ──
@@ -161,7 +184,10 @@ function build(from, out, convertWanted) {
   for (const f of fs.readdirSync(takesDir).filter((n) => /^[0-9a-f]{64}\.json$/.test(n)).sort()) {
     const rec = readJson(path.join(takesDir, f));
     const id = f.slice(0, 64);
-    if (!rec || !rec.audio_file || !fs.existsSync(path.join(takesDir, rec.audio_file))) { unreadable++; continue; }
+    // The audio file must be the one this take's name says (its own id), so
+    // no path in a JSON can point a copy outside takes/.
+    const audio = rec && String(rec.audio_file || "");
+    if (!rec || !AUDIO_RE.test(audio) || audio.slice(0, 64) !== id || !fs.existsSync(path.join(takesDir, audio))) { unreadable++; continue; }
     takes.push({ id, rec, review: readJson(path.join(from, "reviews", id + ".json")) });
   }
   takes.sort((a, b) => String(a.rec.saved_at || "").localeCompare(String(b.rec.saved_at || "")) || a.id.localeCompare(b.id));
@@ -187,8 +213,12 @@ function build(from, out, convertWanted) {
       speakers: speakerCount(rec),
       surface: rec.surface || null,
     };
-    const reference = verdict === "ok" || verdict === "fixed" ? String(review.text || "") : null;
-    all.push(Object.assign({}, base, { status: verdict || "to_review", text: reference, audio_file: "original/" + rec.audio_file }));
+    // An empty label is no reference (the review page refuses one; an old or
+    // hand-written review could still hold one): the take needs another look.
+    const text = verdict === "ok" || verdict === "fixed" ? String(review.text || "").trim() : "";
+    const reference = text ? text : null;
+    const status = verdict === "unusable" || reference !== null ? verdict : "to_review";
+    all.push(Object.assign({}, base, { status, text: reference, audio_file: "original/" + rec.audio_file }));
     if (reference === null) continue;
     let fileName = "audio/" + (convert ? id + ".wav" : rec.audio_file);
     const dest = path.join(out, "data", fileName);
@@ -204,6 +234,11 @@ function build(from, out, convertWanted) {
     }
     keep.add(path.basename(fileName));
     meta.push(Object.assign({ file_name: fileName, text: reference }, base, { verdict }));
+  }
+  // original/ holds the takes that exist: one deleted from the bucket leaves it.
+  const audioNames = new Set(takes.map((t) => t.rec.audio_file));
+  for (const f of fs.readdirSync(path.join(out, "original"))) {
+    if (!audioNames.has(f)) fs.unlinkSync(path.join(out, "original", f));
   }
   // data/ matches the reviews exactly: a take later marked unusable leaves it.
   for (const f of fs.readdirSync(path.join(out, "data", "audio"))) {

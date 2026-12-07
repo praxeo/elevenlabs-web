@@ -107,7 +107,7 @@ acl = private
 no_check_bucket = true
 ```
 
-and run `rclone copy r2:eleven-takes ./eleven-takes` (the whole bucket: `takes/` and your proofreading in `reviews/`). Each `.json` sits next to its audio (its `audio_file` names it), ready for a training set or an A/B run. One file at a time works without rclone: `npx -y wrangler@4 r2 object get eleven-takes/takes/<file> --remote --file <file>`.
+and run `rclone sync r2:eleven-takes ./eleven-takes` (the whole bucket: `takes/` and your proofreading in `reviews/`). Each `.json` sits next to its audio (its `audio_file` names it), ready for a training set or an A/B run. One file at a time works without rclone: `npx -y wrangler@4 r2 object get eleven-takes/takes/<file> --remote --file <file>`.
 
 ### Proofreading them
 
@@ -122,13 +122,13 @@ Each review is saved as `reviews/<sha256>.json` in the same bucket (your text, t
 
 ### Building a dataset
 
-`node tools/export-dataset.mjs --out ./dataset` downloads the bucket (with the environment variables `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`, a token that can read R2; only new files after the first run) and builds:
+`node tools/export-dataset.mjs --out ./dataset` downloads the bucket (with the environment variables `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`, a token that can read R2) into `./eleven-takes` and builds the dataset. After the first run it fetches only what is new or changed, and deletes from the copy anything you deleted from the bucket. It builds:
 
 - `dataset/data/`: the proofread, usable takes, audio converted to 16 kHz mono WAV (with ffmpeg installed), and `metadata.jsonl` with your text as `text` beside the service's `raw_text`, the verdict, noisy, length, service and number of voices. Hugging Face's `audiofolder` loader reads it as is.
 - `dataset/original/`: every recording as saved; `dataset/all_takes.jsonl`: every take with its status (correct / fixed / unusable / to review).
 - `dataset/summary.txt`: what is proofread so far, and each service's word error rate against your text.
 
-With an rclone copy instead: `node tools/export-dataset.mjs --from ./eleven-takes --out ./dataset`. Both folders are patient data, ignored by git.
+With an rclone copy instead: `node tools/export-dataset.mjs --from ./eleven-takes --out ./dataset` (refresh it with `rclone sync`, not `copy`, so takes deleted from the bucket leave it too). Both folders are patient data, ignored by git.
 
 ## Deploy
 

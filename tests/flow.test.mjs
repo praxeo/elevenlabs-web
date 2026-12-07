@@ -9229,6 +9229,7 @@ console.log('--- scenario 67: proofreading the saved takes ---');
   let parses = true;
   try { new Function(pageJs); } catch (e) { parses = String(e); }
   check('s67a: ...whose script parses', pageJs.length > 200 && parses === true, parses);
+  check('s67a: ...and another site cannot frame it', /frame-ancestors 'none'/.test(page.headers.get('content-security-policy') || '') && page.headers.get('x-frame-options') === 'DENY', page.headers.get('content-security-policy') + ' ' + page.headers.get('x-frame-options'));
   check('s67a: no access code -> 401, nothing listed', (await call('/api/review/takes', { code: null })).status === 401);
   check('s67a: a wrong access code -> 401', (await call('/api/review/takes', { code: 'nope' })).status === 401);
   check('s67a: a server with no access code (BYO) -> 403', (await call('/api/review/takes', {}, { ELEVENLABS_API_KEY: 'k', TAKES: bucket })).status === 403);
@@ -9258,6 +9259,14 @@ console.log('--- scenario 67: proofreading the saved takes ---');
   bytes = Buffer.from(await r.arrayBuffer());
   check('s67d: an iPhone take is served from its .mp4 as audio/mp4', r.status === 200 && bytes.equals(t3.audio) && r.headers.get('content-type') === 'audio/mp4', r.status + ' ' + r.headers.get('content-type'));
   check('s67d: no access code, no audio', (await call('/api/review/takes/' + T1 + '/audio', { code: null })).status === 401);
+  // The type comes from the file's own name, never the label the client sent
+  // when it saved the take (a label like text/html must not be served as a page)
+  const T4 = hex67('take-4');
+  const t4 = await seedTake(bucket, T4, { saved_at: '2026-12-05T10:07:00.000Z', rec_ms: 900, provider: 'elevenlabs', model: 'scribe_v2_medical', type: 'text/html; webm', text: 'x' });
+  r = await call('/api/review/takes/' + T4 + '/audio');
+  bytes = Buffer.from(await r.arrayBuffer());
+  check('s67d: a take saved with a strange label is still served as audio/webm, not sniffed', r.status === 200 && bytes.equals(t4.audio) && r.headers.get('content-type') === 'audio/webm' && r.headers.get('x-content-type-options') === 'nosniff', r.status + ' ' + r.headers.get('content-type') + ' ' + r.headers.get('x-content-type-options'));
+  bucket.objs.delete('takes/' + T4 + '.json'); bucket.objs.delete('takes/' + T4 + '.webm');
 
   // (e) saving a review
   const takeJsonBefore = Buffer.from(bucket.objs.get('takes/' + T1 + '.json').buf);
@@ -9290,6 +9299,8 @@ console.log('--- scenario 67: proofreading the saved takes ---');
   check('s67e2: a review of a take that does not exist -> 404', (await call('/api/review/takes/' + hex67('ghost'), { method: 'PUT', body: { text: 'x' } })).status === 404);
   check('s67e2: a body that is not JSON -> 400', (await call('/api/review/takes/' + T1, { method: 'PUT', body: '{nope' })).status === 400);
   check('s67e2: a text that is not a string -> 400', (await call('/api/review/takes/' + T1, { method: 'PUT', body: { text: 42 } })).status === 400);
+  check('s67e2: an EMPTY text is not a reference -> 400 (mark it unusable instead)', (await call('/api/review/takes/' + T1, { method: 'PUT', body: { text: '' } })).status === 400);
+  check('s67e2: ...nor one of only spaces', (await call('/api/review/takes/' + T1, { method: 'PUT', body: { text: '  \n ' } })).status === 400);
   check('s67e2: an oversized review -> 413', (await call('/api/review/takes/' + T1, { method: 'PUT', body: { text: 'x'.repeat(70000) } })).status === 413);
   check('s67e2: no access code, no write', (await call('/api/review/takes/' + T1, { method: 'PUT', code: null, body: { text: 'hacked' } })).status === 401);
   check('s67e2: ...and nothing refused wrote anything', bucket.objs.size === nObjs && JSON.parse(bucket.objs.get('reviews/' + T1 + '.json').buf.toString()).text === 'Chest pain for 2 days.');
@@ -9304,7 +9315,7 @@ console.log('--- scenario 67: proofreading the saved takes ---');
   await seedTake(bucketF, T3, { saved_at: '2026-12-05T10:05:00.000Z', rec_ms: 1200, provider: 'scribe_v3', model: 'scribe_v3', ext: 'mp4', type: 'audio/mp4', text: 'Ankle swelling.', words: [w67('Ankle', 0.1, 0.5)] });
   const envF = { ELEVENLABS_API_KEY: 'srv-key', APP_PASSPHRASE: 'sesame', TAKES: bucketF };
   const reviewOf = (id) => { const o = bucketF.objs.get('reviews/' + id + '.json'); return o ? JSON.parse(o.buf.toString()) : null; };
-  const mkPage = (stored) => {
+  const mkPage = (stored, envX, hook) => {
     const calls = [];
     const dom = new JSDOM(pageHtml, {
       runScripts: 'dangerously', url: 'https://dictation.test/review',
@@ -9313,9 +9324,11 @@ console.log('--- scenario 67: proofreading the saved takes ---');
         win.URL.createObjectURL = () => 'blob:take-' + calls.length; win.URL.revokeObjectURL = () => {};
         win.HTMLMediaElement.prototype.play = function () { this._played = (this._played || 0) + 1; return Promise.resolve(); };
         win.HTMLMediaElement.prototype.pause = function () {};
+        win.HTMLMediaElement.prototype.load = function () {};
         win.fetch = (url, init = {}) => {
           calls.push({ url: String(url), method: init.method || 'GET', auth: init.headers && (init.headers['x-app-auth'] || (init.headers.get && init.headers.get('x-app-auth'))) });
-          return worker.default.fetch(new Request(new URL(String(url), 'https://dictation.test/').href, { method: init.method || 'GET', headers: init.headers, body: init.body }), envF, ctx);
+          const go = () => worker.default.fetch(new Request(new URL(String(url), 'https://dictation.test/').href, { method: init.method || 'GET', headers: init.headers, body: init.body }), envX || envF, ctx);
+          return hook ? hook(String(url), init.method || 'GET', go) : go();
         };
       },
     });
@@ -9399,6 +9412,93 @@ console.log('--- scenario 67: proofreading the saved takes ---');
   check('s67h: Enter pressed again while the next take loads saves nothing more', puts.length === 1 && reviewOf(T2) === null, JSON.stringify(puts.map((u) => u.slice(-8))) + ' ' + JSON.stringify(reviewOf(T2)));
   check('s67h: ...and the next take is on screen, not skipped', hx().value === 'No fever or chills. Hello there.' && /2 to review/.test(H.doc.getElementById('progress').textContent), JSON.stringify(hx().value) + ' | ' + H.doc.getElementById('progress').textContent);
   H.dom.window.close();
+
+  // (i) the page never pairs a text with the wrong audio, never saves an
+  // empty label, and a filter change mid-save drops nothing
+  const TF = hex67('take-failed'), TA = hex67('take-no-audio'), TB = hex67('take-b');
+  const bucketI = mkBucket67();
+  await seedTake(bucketI, TB, { saved_at: '2026-12-05T09:00:00.000Z', rec_ms: 1500, provider: 'elevenlabs', model: 'scribe_v2_medical', text: 'Wound is clean.' });
+  await seedTake(bucketI, TA, { saved_at: '2026-12-05T09:10:00.000Z', rec_ms: 1800, provider: 'elevenlabs', model: 'scribe_v2_medical', text: 'No drainage.' });
+  await seedTake(bucketI, TF, { saved_at: '2026-12-05T09:20:00.000Z', rec_ms: 2500, provider: 'elevenlabs', model: 'scribe_v2_medical', text: null });
+  { const f = JSON.parse(bucketI.objs.get('takes/' + TF + '.json').buf.toString()); f.ok = false; f.status = 504; f.error = 'timed out'; await bucketI.put('takes/' + TF + '.json', JSON.stringify(f)); }
+  const reviewI = (id) => { const o = bucketI.objs.get('reviews/' + id + '.json'); return o ? JSON.parse(o.buf.toString()) : null; };
+  const envI = Object.assign({}, envF, { TAKES: bucketI });
+  const putsI = [];
+  let audioGate = null; // when set, TA's audio waits for it, then 404s
+  let putGate = null;   // when set, a PUT waits for it
+  const I = mkPage('sesame', envI, async (u, m, go) => {
+    if (m === 'PUT') { putsI.push(u.slice(-64)); if (putGate) await putGate; }
+    if (u.endsWith('/' + TA + '/audio')) { if (audioGate) await audioGate; return new Response(JSON.stringify({ error: 'missing' }), { status: 404 }); }
+    return go();
+  });
+  const ix = () => I.doc.getElementById('text');
+  const iSave = () => I.doc.getElementById('saveBtn');
+  const iPlayer = () => I.doc.getElementById('player');
+  const enterI = () => ix().dispatchEvent(new I.win.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  await waitFor(() => /^blob:/.test(iPlayer().src) && I.doc.getElementById('meta').textContent.length > 0);
+  check('s67i: a take that failed to transcribe opens with an empty box and NO "Correct" button', ix().value === '' && iSave().disabled === true && !/correct/i.test(iSave().textContent), JSON.stringify(ix().value) + ' | ' + iSave().disabled + ' ' + iSave().textContent);
+  enterI();
+  await sleep(150);
+  check('s67i: ...Enter on the empty box saves nothing', putsI.length === 0 && reviewI(TF) === null, JSON.stringify(putsI));
+  const blobF = iPlayer().src;
+  let openAudio;
+  audioGate = new Promise((res) => { openAudio = res; });
+  ix().value = 'Left knee pain.';
+  ix().dispatchEvent(new I.win.Event('input', { bubbles: true }));
+  check('s67i: ...typing what was said makes it savable', iSave().disabled === false, iSave().textContent);
+  enterI();
+  await waitFor(() => reviewI(TF) && ix().value === 'No drainage.');
+  check('s67i: ...and it is saved as FIXED with your words', reviewI(TF) && reviewI(TF).verdict === 'fixed' && reviewI(TF).text === 'Left knee pain.', JSON.stringify(reviewI(TF)));
+  await sleep(60);
+  check('s67i: while the next take\'s audio loads, the player does not hold the LAST take\'s recording', iPlayer().src !== blobF && !/^blob:/.test(iPlayer().src || ''), JSON.stringify(iPlayer().src) + ' vs ' + blobF);
+  check('s67i: ...and its text cannot be confirmed yet', iSave().disabled === true, iSave().disabled);
+  enterI();
+  await sleep(100);
+  check('s67i: ...an Enter then saves nothing', putsI.length === 1 && reviewI(TA) === null, JSON.stringify(putsI));
+  openAudio();
+  await waitFor(() => /audio/i.test(I.doc.getElementById('status').textContent));
+  check('s67i: audio that cannot be loaded is said', /audio/i.test(I.doc.getElementById('status').textContent) && I.doc.getElementById('status').className === 'err', I.doc.getElementById('status').textContent);
+  check('s67i: ...the text still cannot be confirmed without its audio', iSave().disabled === true && !/^blob:/.test(iPlayer().src || ''), iSave().disabled + ' ' + iPlayer().src);
+  enterI();
+  await sleep(100);
+  check('s67i: ...Enter saves nothing', putsI.length === 1 && reviewI(TA) === null, JSON.stringify(putsI));
+  check('s67i: ...but it can be marked unusable', I.doc.getElementById('unusableBtn').disabled === false);
+  I.doc.getElementById('unusableBtn').click();
+  await waitFor(() => reviewI(TA) && ix().value === 'Wound is clean.' && /^blob:/.test(iPlayer().src));
+  check('s67i: ...which saves no reference and moves on', reviewI(TA) && reviewI(TA).verdict === 'unusable' && ix().value === 'Wound is clean.', JSON.stringify(reviewI(TA)));
+  await waitFor(() => iSave().disabled === false);
+  let openPut;
+  putGate = new Promise((res) => { openPut = res; });
+  enterI();
+  await waitFor(() => putsI.length === 3);
+  const filterI = I.doc.getElementById('filter');
+  filterI.value = 'all';
+  filterI.dispatchEvent(new I.win.Event('change', { bubbles: true }));
+  await sleep(50);
+  openPut();
+  putGate = null;
+  await waitFor(() => reviewI(TB) && /caught up/i.test(I.doc.getElementById('progress').textContent));
+  await sleep(100);
+  check('s67i: a filter change while a save is in flight is not taken (nothing skipped, nothing dropped)', reviewI(TB) && reviewI(TB).verdict === 'ok' && filterI.value === 'todo' && /caught up/i.test(I.doc.getElementById('progress').textContent) && putsI.length === 3,
+    filterI.value + ' | ' + I.doc.getElementById('progress').textContent + ' | ' + JSON.stringify(putsI.map((x) => x.slice(0, 6))));
+  I.dom.window.close();
+
+  // (j) guessing the access code: past the fail budget an address is refused
+  // outright for the rest of the window, the right code included (a 429 for a
+  // wrong guess and a 200 for the right one would let guessing go on forever)
+  const callIp = (ip, code, env = env67) => worker.default.fetch(new Request('https://dictation.test/api/review/takes', { headers: Object.assign({ 'cf-connecting-ip': ip }, code ? { 'x-app-auth': code } : {}) }), env, ctx);
+  check('s67j: the right code from a fresh address works', (await callIp('10.67.0.1', 'sesame')).status === 200);
+  const st = [];
+  for (let k = 0; k < 22; k++) st.push((await callIp('10.67.0.2', 'guess' + k)).status);
+  check('s67j: wrong guesses: 401, then 429 past the budget', st[0] === 401 && st[st.length - 1] === 429, st.join(','));
+  check('s67j: ...and then even the RIGHT code is refused from that address', (await callIp('10.67.0.2', 'sesame')).status === 429);
+  check('s67j: ...the reports route shares the gate', (await worker.default.fetch(new Request('https://dictation.test/api/report', { headers: { 'cf-connecting-ip': '10.67.0.2', 'x-app-auth': 'sesame' } }), env67, ctx)).status === 429);
+  check('s67j: ...another address is not affected', (await callIp('10.67.0.3', 'sesame')).status === 200);
+  const tripped = { limit: async () => ({ success: false }) };
+  check('s67j: the global volume limiter is consulted before the code is checked', (await callIp('10.67.0.4', 'sesame', Object.assign({}, env67, { SESSION_RL: tripped }))).status === 429);
+  check('s67j: the global fail limiter tripping locks the address out here too', (await callIp('10.67.0.5', 'nope', Object.assign({}, env67, { SESSION_FAIL_RL: tripped }))).status === 429 && (await callIp('10.67.0.5', 'sesame')).status === 429);
+  const broken = { limit: async () => { throw new Error('limiter down'); } };
+  check('s67j: a broken limiter fails open', (await callIp('10.67.0.6', 'sesame', Object.assign({}, env67, { SESSION_RL: broken, SESSION_FAIL_RL: broken }))).status === 200);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -9409,7 +9509,7 @@ console.log('--- scenario 67: proofreading the saved takes ---');
 // ─────────────────────────────────────────────────────────────────────────────
 console.log('--- scenario 68: exporting the dataset ---');
 {
-  const { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync } = await import('fs');
+  const { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync } = await import('fs');
   const { tmpdir } = await import('os');
   const { spawnSync } = await import('child_process');
   const script = join(here, '..', 'tools', 'export-dataset.mjs');
@@ -9455,6 +9555,101 @@ console.log('--- scenario 68: exporting the dataset ---');
   check('s68c: ...and counts what is left to proofread', /1 to review/.test(summary) && /1 unusable/.test(summary), summary);
   const again = spawnSync(process.execPath, [script, '--from', src, '--out', out, '--no-convert'], { encoding: 'utf8' });
   check('s68d: a second export over the same folder gives the same dataset', again.status === 0 && lines(join(out, 'data', 'metadata.jsonl')).length === 2 && lines(join(out, 'all_takes.jsonl')).length === 4, (again.stderr || '').slice(0, 300));
+  // A review changed to unusable takes the take out of data/; an empty
+  // "correct" label is never a reference; a take deleted from the bucket
+  // leaves original/; a take naming an audio file outside takes/ is skipped
+  review(A, { verdict: 'unusable', text: null, raw_text: 'Chest pain for two days.', noisy: false });
+  review(D, { verdict: 'ok', text: '', raw_text: 'Not reviewed yet.', noisy: false });
+  for (const f of [C + '.json', C + '.webm']) rmSync(join(src, 'takes', f));
+  rmSync(join(src, 'reviews', C + '.json'));
+  const F = id('f');
+  writeFileSync(join(src, 'secret.webm'), 'NOT-A-TAKE');
+  writeFileSync(join(src, 'takes', F + '.json'), JSON.stringify({ v: 1, saved_at: '2026-12-05T14:00:00.000Z', audio_file: '../secret.webm', rec_ms: 1000, ok: true, provider: 'elevenlabs', model: 'scribe_v2_medical', text: 'x', answer: { text: 'x', words: [] } }));
+  review(F, { verdict: 'ok', text: 'x', raw_text: 'x', noisy: false });
+  const third = spawnSync(process.execPath, [script, '--from', src, '--out', out, '--no-convert'], { encoding: 'utf8' });
+  const meta3 = lines(join(out, 'data', 'metadata.jsonl'));
+  const all3 = lines(join(out, 'all_takes.jsonl'));
+  const status3 = Object.fromEntries(all3.map((t) => [t.id, t.status]));
+  check('s68d: a take later marked unusable leaves data/ (its audio too)', third.status === 0 && meta3.length === 1 && meta3[0].id === B && readdirSync(join(out, 'data', 'audio')).join(',') === B + '.webm', JSON.stringify(meta3.map((m) => m.id)) + ' ' + readdirSync(join(out, 'data', 'audio')).join(','));
+  check('s68d: an EMPTY "correct" label is no reference: the take still needs review', status3[D] === 'to_review' && !meta3.some((m) => m.id === D), JSON.stringify(status3));
+  check('s68d: a take deleted from the bucket leaves original/ and the lists', !(C in status3) && !existsSync(join(out, 'original', C + '.webm')), readdirSync(join(out, 'original')).join(','));
+  check('s68d: a take naming audio outside takes/ is skipped, nothing copied out of place', !(F in status3) && !existsSync(join(out, 'secret.webm')) && !existsSync(join(out, 'data', 'secret.webm')) && /1 skipped/.test(readFileSync(join(out, 'summary.txt'), 'utf8')), JSON.stringify(status3) + ' ' + readdirSync(out).join(','));
+
+  // The download (Cloudflare's R2 REST API), against a local stand-in: it
+  // follows the listing's pages, sends the token, fetches only what is new or
+  // CHANGED (by etag: a re-saved take can keep its size), and mirrors
+  // deletions, so a take or review removed from the bucket leaves the copy.
+  {
+    const { createServer } = await import('http');
+    const { spawn } = await import('child_process');
+    const store = new Map();
+    const putObj = (k, v) => store.set(k, { buf: Buffer.from(v), etag: createHash('md5').update(v).digest('hex'), at: new Date().toISOString() });
+    const takeJson = (h, text, at) => JSON.stringify({ v: 1, saved_at: at, audio_file: h + '.webm', audio_sha256: h, rec_ms: 1000, ok: true, provider: 'elevenlabs', model: 'scribe_v2_medical', text, answer: { text, words: [] } });
+    const reviewJson = (h, verdict, text) => JSON.stringify({ v: 1, id: h, verdict, text, raw_text: '', noisy: false });
+    const R1 = id('r1'), R2 = id('r2'), R3 = id('r3');
+    putObj('takes/' + R1 + '.json', takeJson(R1, 'Fever x2.', '2026-12-05T10:00:00.000Z')); putObj('takes/' + R1 + '.webm', 'AUDIO-R1');
+    putObj('takes/' + R2 + '.json', takeJson(R2, 'Cough.', '2026-12-05T11:00:00.000Z')); putObj('takes/' + R2 + '.webm', 'AUDIO-R2');
+    putObj('takes/' + R3 + '.json', takeJson(R3, 'Rash.', '2026-12-05T12:00:00.000Z')); putObj('takes/' + R3 + '.webm', 'AUDIO-R3');
+    putObj('reviews/' + R2 + '.json', reviewJson(R2, 'ok', 'Cough.'));
+    putObj('reviews/' + R3 + '.json', reviewJson(R3, 'ok', 'Rash.'));
+    putObj('other/notes.txt', 'not ours');
+    const log = [];
+    let listFails = false;
+    const prefix = '/accounts/acct/r2/buckets/eleven-takes/objects';
+    const srv = createServer((req, res) => {
+      const u = new URL(req.url, 'http://x');
+      log.push({ path: u.pathname, auth: req.headers.authorization });
+      const send = (code, body, type = 'application/json') => { res.writeHead(code, { 'content-type': type }); res.end(body); };
+      if (req.headers.authorization !== 'Bearer tok') return send(403, JSON.stringify({ success: false, errors: [{ message: 'no' }] }));
+      if (u.pathname === prefix) {
+        if (listFails) return send(500, JSON.stringify({ success: false, errors: [{ message: 'boom' }] }));
+        const keys = [...store.keys()].sort();
+        const start = Number(u.searchParams.get('cursor') || 0), n = 3;
+        const page = keys.slice(start, start + n).map((k) => ({ key: k, size: store.get(k).buf.length, etag: store.get(k).etag, last_modified: store.get(k).at }));
+        const more = start + n < keys.length;
+        return send(200, JSON.stringify({ success: true, result: page, result_info: { is_truncated: more, cursor: more ? String(start + n) : '', per_page: n } }));
+      }
+      if (u.pathname.startsWith(prefix + '/')) {
+        const k = decodeURIComponent(u.pathname.slice(prefix.length + 1));
+        const o = store.get(k);
+        return o ? send(200, o.buf, 'application/octet-stream') : send(404, '{}');
+      }
+      send(404, '{}');
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const base = 'http://127.0.0.1:' + srv.address().port;
+    const cache = join(root, 'cache'), outR = join(root, 'out-rest');
+    const runRest = () => new Promise((resolve) => {
+      const p = spawn(process.execPath, [script, '--cache', cache, '--out', outR, '--no-convert'], { env: Object.assign({}, process.env, { CLOUDFLARE_ACCOUNT_ID: 'acct', CLOUDFLARE_API_TOKEN: 'tok', CLOUDFLARE_API_BASE: base }) });
+      let err = '';
+      p.stderr.on('data', (d) => { err += d; });
+      p.on('close', (code) => resolve({ code, err }));
+    });
+    const gets = () => log.filter((l) => l.path.startsWith(prefix + '/')).length;
+    const lists = () => log.filter((l) => l.path === prefix).length;
+    const cached = (k) => existsSync(join(cache, k)) ? readFileSync(join(cache, k), 'utf8') : null;
+    let res = await runRest();
+    check('s68f: the download follows every page of the listing, with the token', res.code === 0 && lists() === 3 && log.every((l) => l.auth === 'Bearer tok'), res.code + ' ' + res.err.slice(0, 300) + ' lists=' + lists());
+    check('s68f: ...fetches each take and review byte for byte, nothing that is not ours', gets() === 8 && cached('takes/' + R1 + '.webm') === 'AUDIO-R1' && cached('reviews/' + R3 + '.json') === reviewJson(R3, 'ok', 'Rash.') && !existsSync(join(cache, 'other')), 'gets=' + gets());
+    check('s68f: ...and builds the dataset from it', lines(join(outR, 'data', 'metadata.jsonl')).map((m) => m.id).join(',') === [R2, R3].join(','));
+    let before = gets();
+    res = await runRest();
+    check('s68f: a second run downloads nothing that has not changed', res.code === 0 && gets() === before, 'gets ' + before + ' -> ' + gets());
+    putObj('takes/' + R1 + '.json', takeJson(R1, 'Fever x3.', '2026-12-05T10:00:00.000Z'));
+    putObj('reviews/' + R1 + '.json', reviewJson(R1, 'fixed', 'Fever times three.'));
+    for (const k of ['takes/' + R3 + '.json', 'takes/' + R3 + '.webm', 'reviews/' + R3 + '.json']) store.delete(k);
+    before = gets();
+    res = await runRest();
+    check('s68f: a take re-saved at the SAME size is fetched again (by etag)', res.code === 0 && cached('takes/' + R1 + '.json') === takeJson(R1, 'Fever x3.', '2026-12-05T10:00:00.000Z') && gets() - before === 2, 'gets +' + (gets() - before) + ' ' + cached('takes/' + R1 + '.json'));
+    const allR = lines(join(outR, 'all_takes.jsonl'));
+    check('s68f: ...and its new text is what the dataset uses', (allR.find((t) => t.id === R1) || {}).raw_text === 'Fever x3.', JSON.stringify(allR.find((t) => t.id === R1)));
+    check('s68f: a take deleted from the bucket is deleted from the copy and the dataset', !existsSync(join(cache, 'takes', R3 + '.json')) && !existsSync(join(cache, 'takes', R3 + '.webm')) && !existsSync(join(cache, 'reviews', R3 + '.json')) &&
+      !allR.some((t) => t.id === R3) && !existsSync(join(outR, 'original', R3 + '.webm')), readdirSync(join(cache, 'takes')).length + ' ' + allR.map((t) => t.id.slice(0, 4)).join(','));
+    listFails = true;
+    res = await runRest();
+    check('s68f: a listing that fails is loud and deletes nothing', res.code !== 0 && /listing/.test(res.err) && existsSync(join(cache, 'takes', R1 + '.json')) && existsSync(join(cache, 'takes', R2 + '.webm')), res.code + ' ' + res.err.slice(0, 200));
+    srv.close();
+  }
   const bad = spawnSync(process.execPath, [script, '--from', join(root, 'nowhere'), '--out', join(root, 'out2'), '--no-convert'], { encoding: 'utf8' });
   check('s68d: a folder with no takes/ fails loud', bad.status !== 0 && /takes/.test(bad.stderr), bad.status + ' ' + bad.stderr);
 

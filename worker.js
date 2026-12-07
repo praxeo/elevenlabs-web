@@ -868,7 +868,40 @@ const FALLBACK_AFTER_PER_AUDIO_S_MS = 40;   // ...longer for a long take (Eleven
 const FALLBACK_AFTER_MAX_MS = 20000;
 const SONIOX_POLL_MS = [150, 250, 350, 500, 700, 900, 1000]; // then every 1000 ms
 const SONIOX_POLL_MAX = 30;                 // with the other calls, well under a Worker's subrequest limit
-const SONIOX_TERMS_MAX_CHARS = 6000;        // Soniox's whole context limit is ~10,000 characters
+const SONIOX_TERMS_MAX_CHARS = 6000;        // the keyterms' share of Soniox's context (see SONIOX_CONTEXT_MAX_CHARS)
+// What Soniox is told about every take besides its keyterms, laid out as
+// Soniox's context guide asks (2026-12): `general` = 2 to 8 short facts, the
+// domain first (names alone do not say what the audio is about); `text` =
+// background that mentions the kinds of words the audio will use; `terms` =
+// the take's keyterms, spelled our way. Generic clinical background, because
+// the client does not say which specialty a take is from. It names KINDS of
+// words and standard chart phrases, never a sentence to expect: the model
+// leans toward what the context names, and a note must hold only what was said.
+const SONIOX_CONTEXT_GENERAL = [
+  { key: "domain", value: "clinical medicine" },
+  { key: "topic", value: "patient chart documentation" },
+  { key: "setting", value: "dictation into an electronic health record" },
+  { key: "speaker", value: "physician or other clinician" },
+  { key: "note types", value: "H&P, ED note, progress note, consult, procedure note, discharge summary" },
+];
+const SONIOX_CONTEXT_TEXT = [
+  "A clinician dictates part of a patient's chart note, from a few words to several minutes at a time, to be pasted into the medical record.",
+  "",
+  "## Vocabulary to expect",
+  "- Diagnoses, symptoms and anatomy",
+  "- Medications with doses, routes and frequencies",
+  "- Vital signs, lab values and imaging findings",
+  "- Procedures, devices, wounds and their measurements",
+  "- Standard chart phrases: history of, status post, denies, positive for, negative for, no acute distress, within normal limits, unremarkable, follow up",
+  "- Common abbreviations: CBC, BMP, CMP, CT, MRI, EKG, IV, PO, PRN",
+  "",
+  "## Note sections",
+  "Chief complaint; history of present illness; past medical, surgical, social and family history; medications; allergies; review of systems; physical exam; labs and imaging; medical decision making; assessment and plan; disposition",
+].join("\n");
+// The whole context as JSON. Soniox refuses a context over 8,000 tokens
+// (about 10,000 characters) with invalid_request, which would fail the take
+// at Soniox, so the keyterms get what is left under this after the rest.
+const SONIOX_CONTEXT_MAX_CHARS = 9000;
 const SONIOX_CLEANUP_TRIES = 5;
 const JSON_CT = "application/json; charset=utf-8";
 
@@ -1371,19 +1404,22 @@ function sonioxRequest(fileId, get) {
   } catch {
     keyterms = [];
   }
+  const context = {
+    general: SONIOX_CONTEXT_GENERAL.map((g) => ({ key: g.key, value: g.value })),
+    text: SONIOX_CONTEXT_TEXT,
+  };
+  // The keyterms in the client's order (custom, then the checked lists, then
+  // the always-on ones), as many as fit; ',"terms":[]' is 11 characters and
+  // each term costs its JSON length plus a comma.
+  const room = Math.min(SONIOX_TERMS_MAX_CHARS, SONIOX_CONTEXT_MAX_CHARS - JSON.stringify(context).length - 11);
   const terms = [];
   let chars = 0;
   for (const term of sanitizeKeyterms(keyterms, { maxChars: 49, maxWords: 5, maxTerms: 1000 })) {
-    if (chars + term.length + 4 > SONIOX_TERMS_MAX_CHARS) break;
+    const cost = JSON.stringify(term).length + 1;
+    if (chars + cost > room) break;
     terms.push(term);
-    chars += term.length + 4;
+    chars += cost;
   }
-  const context = {
-    general: [
-      { key: "domain", value: "Healthcare" },
-      { key: "topic", value: "A clinician dictating a medical note" },
-    ],
-  };
   if (terms.length) context.terms = terms;
   return {
     model: SONIOX_MODEL,

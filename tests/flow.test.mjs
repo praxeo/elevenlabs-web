@@ -9675,5 +9675,206 @@ console.log('--- scenario 68: exporting the dataset ---');
   }
 }
 
+// ===== Scenario 69: a note's buttons work while a note has the focus (2026-12-14) =====
+// The owner: "Copy button doesn't work." A browser fires "click" only when the
+// press and the release land on the SAME element. Pressing a note's button
+// takes the focus off a note (one being edited, or the one the window put the
+// focus back on when it came back from Cerner), and that blur rebuilt the
+// whole list at once (after an edit) or a tick later — so the button pressed
+// was gone by the release and nothing happened, silently. Reproduced in a real
+// Chromium: Copy after clicking into a note copied nothing. jsdom does not
+// drop such a click, so this pins what a real browser needs: the button
+// pressed is still the one on screen when it is let go, and its click does
+// what it says. Mouse order: press, blur, release, click. Touch order: press,
+// release, then blur and click.
+console.log('--- scenario 69: a note button pressed while a note has the focus ---');
+{
+  const notes69 = [
+    { text: 'Second note about chest pain. ', createdAt: '2026-12-14T10:01:00.000Z', engine: 'batch' },
+    { text: 'First note about abdominal pain. ', createdAt: '2026-12-14T10:00:00.000Z', engine: 'batch' },
+  ];
+  const mk69 = (settings) => new JSDOM(html, {
+    runScripts: 'dangerously', url: 'https://dictation.test/',
+    beforeParse(win) {
+      win.isSecureContext = true;
+      Object.defineProperty(win.document, 'visibilityState', { value: 'visible', configurable: true });
+      win.URL.createObjectURL = () => 'blob:mock'; win.URL.revokeObjectURL = () => {};
+      win.AudioContext = MockAudioCtx; win.WebSocket = MockWS;
+      win.navigator.vibrate = () => true;
+      Object.defineProperty(win.navigator, 'clipboard', { value: { writeText: (t) => { win._clip = t; return Promise.resolve(); } }, configurable: true });
+      win.navigator.mediaDevices = { getUserMedia: () => Promise.resolve(mockStream), addEventListener() {} };
+      win.fetch = () => Promise.resolve({ ok: true, status: 204, headers: { get: () => null }, text: () => Promise.resolve('') });
+      win.localStorage.setItem('scribe_v2_settings_v9', JSON.stringify(Object.assign({ saveApiKey: true }, settings)));
+      win.localStorage.setItem('elevenlabs_api_key_browser_v9', 'k-69');
+      win.localStorage.setItem('scribe_v2_transcripts_v9', JSON.stringify(notes69));
+      win.addEventListener('error', (e) => { console.log('PAGE ERROR (69):', e.message); failures++; });
+    },
+  });
+  const ev69 = (W, el, type) => el.dispatchEvent(new W.Event(type, { bubbles: true }));
+  const stored69 = (W) => JSON.parse(W.localStorage.getItem('scribe_v2_transcripts_v9') || '[]');
+
+  // Desktop list, mouse order.
+  {
+    const dom = mk69({});
+    const W = dom.window, D = W.document;
+    await sleep(250);
+    const card = (i) => D.querySelectorAll('#deskNotes .bnote')[i];
+    check('s69: the desktop list shows the two notes', D.querySelectorAll('#deskNotes .bnote').length === 2);
+
+    // 69a: the note was clicked into (or the window put the focus back on it), unchanged.
+    let txt = card(0).querySelector('.bnote-text');
+    let copy = card(0).querySelector('.bnote-copy');
+    W._clip = 'BEFORE';
+    ev69(W, txt, 'focus');
+    ev69(W, copy, 'pointerdown');
+    txt.dispatchEvent(new W.Event('blur'));
+    await sleep(40); // a real click holds the button down for tens of ms
+    check('s69a: the Copy pressed after focusing a note is still on screen when it is let go', copy.isConnected);
+    ev69(W, copy, 'pointerup');
+    copy.click();
+    await sleep(20);
+    check('s69a: ...and its click copies the note', W._clip === 'Second note about chest pain. ', JSON.stringify(W._clip));
+
+    // 69b: the note was EDITED, then Copy: the blur saves the edit (that one re-rendered at once).
+    // Its status line ("Saved your edit") sits ABOVE the notes: in a real browser
+    // a change in its height (a three-line status becoming one line) moved the
+    // pressed button 40 px from under the pointer, losing the click the same way.
+    const status69 = () => D.getElementById('status').textContent.trim();
+    txt = card(0).querySelector('.bnote-text');
+    copy = card(0).querySelector('.bnote-copy');
+    W._clip = 'BEFORE';
+    ev69(W, txt, 'focus');
+    const statusBefore69 = status69();
+    ev69(W, copy, 'pointerdown');
+    txt.textContent = 'Second note about chest pain, resolved.';
+    txt.dispatchEvent(new W.Event('blur'));
+    check('s69b: the Copy pressed after an edit is still on screen when it is let go', copy.isConnected);
+    check('s69b: ...and the status line above the notes does not change under the press', status69() === statusBefore69, status69());
+    await sleep(40);
+    check('s69b: ...still, a moment later', copy.isConnected && status69() === statusBefore69, status69());
+    ev69(W, copy, 'pointerup');
+    copy.click();
+    await sleep(20);
+    check('s69b: ...its click copies the EDITED note', W._clip === 'Second note about chest pain, resolved.', JSON.stringify(W._clip));
+    check('s69b: ...and the status says it was copied (the click spoke last)', status69() === 'Copied to clipboard.', status69());
+    check('s69b: ...the edit is saved', stored69(W)[0].text === 'Second note about chest pain, resolved.' && !!stored69(W)[0].editedAt, JSON.stringify(stored69(W)[0]));
+    check('s69b: ...and once the click is over the list catches up ("edited")', card(0) !== copy.closest('.bnote') && card(0).querySelector('.bnote-time').textContent.includes('edited'), card(0).querySelector('.bnote-time').textContent);
+
+    // 69c: "Add to this" on the OTHER note after an edit: the arm takes.
+    txt = card(0).querySelector('.bnote-text');
+    let add = card(1).querySelector('.bnote-add');
+    ev69(W, txt, 'focus');
+    ev69(W, add, 'pointerdown');
+    txt.textContent = 'Second note about chest pain, resolved. Discharged.';
+    txt.dispatchEvent(new W.Event('blur'));
+    await sleep(40);
+    check('s69c: an "Add to this" pressed after an edit is still on screen when let go', add.isConnected);
+    ev69(W, add, 'pointerup');
+    add.click();
+    await sleep(20);
+    check('s69c: ...and its click arms that note', card(1).classList.contains('target') && /Adding next take/.test(card(1).querySelector('.bnote-add').textContent), card(1).className);
+    card(1).querySelector('.bnote-add').click(); // disarm
+    await sleep(20);
+
+    // 69d: a press that ends with no click (dragged off) still lets the list catch up.
+    txt = card(0).querySelector('.bnote-text');
+    copy = card(0).querySelector('.bnote-copy');
+    ev69(W, txt, 'focus');
+    ev69(W, copy, 'pointerdown');
+    txt.textContent = 'Edited once more.';
+    txt.dispatchEvent(new W.Event('blur'));
+    ev69(W, D.body, 'pointerup');
+    await sleep(900);
+    check('s69d: a press with no click: the list is re-rendered shortly after the release', !copy.isConnected && card(0).querySelector('.bnote-text').textContent === 'Edited once more.', String(copy.isConnected));
+    check('s69d: ...and the edit\'s own status is said then', status69() === 'Saved your edit to the note.', status69());
+
+    // 69e: a cancelled press (a touch that became a scroll) releases at once.
+    txt = card(0).querySelector('.bnote-text');
+    copy = card(0).querySelector('.bnote-copy');
+    ev69(W, txt, 'focus');
+    ev69(W, copy, 'pointerdown');
+    txt.textContent = 'Edited a third time.';
+    txt.dispatchEvent(new W.Event('blur'));
+    ev69(W, copy, 'pointercancel');
+    await sleep(20);
+    check('s69e: a cancelled press releases the list at once', !copy.isConnected && card(0).querySelector('.bnote-time').textContent.includes('edited'), String(copy.isConnected));
+
+    // 69f: a press that never ends (the release went to another window) is not held forever.
+    txt = card(0).querySelector('.bnote-text');
+    copy = card(0).querySelector('.bnote-copy');
+    ev69(W, txt, 'focus');
+    ev69(W, copy, 'pointerdown');
+    txt.textContent = 'Edited a fourth time.';
+    txt.dispatchEvent(new W.Event('blur'));
+    await sleep(2300);
+    check('s69f: a press that never ends holds the list for at most ~2 s', !copy.isConnected, String(copy.isConnected));
+
+    // 69i: a WARNING from the blur is never dropped: an emptied note is refused,
+    // and a click that said something itself does not hide that.
+    txt = card(0).querySelector('.bnote-text');
+    add = card(1).querySelector('.bnote-add');
+    ev69(W, txt, 'focus');
+    ev69(W, add, 'pointerdown');
+    txt.textContent = '   ';
+    txt.dispatchEvent(new W.Event('blur'));
+    ev69(W, add, 'pointerup');
+    add.click();
+    await sleep(20);
+    check('s69i: an emptied note under a press: the click still arms its note', card(1).classList.contains('target'), card(1).className);
+    check('s69i: ...and the refusal (a warning) is shown after it, the text kept', /can't be empty/.test(status69()) && stored69(W)[0].text === 'Edited a fourth time.' && card(0).querySelector('.bnote-text').textContent === 'Edited a fourth time.', status69() + ' | ' + stored69(W)[0].text);
+    card(1).querySelector('.bnote-add').click(); // disarm
+    await sleep(20);
+
+    // 69g: a press OUTSIDE the notes never holds them (the record band, the settings).
+    txt = card(0).querySelector('.bnote-text');
+    copy = card(0).querySelector('.bnote-copy');
+    ev69(W, txt, 'focus');
+    ev69(W, D.getElementById('status'), 'pointerdown');
+    txt.textContent = 'Edited a fifth time.';
+    txt.dispatchEvent(new W.Event('blur'));
+    check('s69g: a press elsewhere does not hold the notes (re-rendered on the blur, as before)', !copy.isConnected);
+    ev69(W, D.body, 'pointerup');
+    dom.window.close();
+  }
+
+  // Phone list, touch order: press, release, THEN the blur and the click.
+  {
+    const dom = mk69({ bigButtonMode: 'always', micTipsSeen: true });
+    const W = dom.window, D = W.document;
+    await sleep(250);
+    const card = (i) => D.querySelectorAll('#bigNotes .bnote')[i];
+    check('s69h: the phone layout shows the notes', D.body.classList.contains('bigbtn') && D.querySelectorAll('#bigNotes .bnote').length === 2);
+    const txt = card(0).querySelector('.bnote-text');
+    const copy = card(0).querySelector('.bnote-copy');
+    W._clip = 'BEFORE';
+    ev69(W, txt, 'focus');
+    ev69(W, copy, 'pointerdown');
+    ev69(W, copy, 'pointerup');
+    txt.textContent = 'Phone edit.';
+    txt.dispatchEvent(new W.Event('blur'));
+    await sleep(10);
+    check('s69h: a tapped Copy (touch order) is still on screen when its click comes', copy.isConnected);
+    copy.click();
+    await sleep(20);
+    check('s69h: ...and copies the edited note', W._clip === 'Phone edit.', JSON.stringify(W._clip));
+    check('s69h: ...and the list catches up after the tap', card(0) !== copy.closest('.bnote') && card(0).querySelector('.bnote-time').textContent.includes('edited'));
+    // The selection checkbox: its change fires AFTER the click, so the list must
+    // not be rebuilt under it before then either.
+    const txt2 = card(0).querySelector('.bnote-text');
+    const sel = card(1).querySelector('.bnote-sel');
+    ev69(W, txt2, 'focus');
+    ev69(W, sel, 'pointerdown');
+    ev69(W, sel, 'pointerup');
+    txt2.textContent = 'Phone edit, again.';
+    txt2.dispatchEvent(new W.Event('blur'));
+    await sleep(10);
+    check('s69h: a tapped note checkbox is still on screen when its click comes', sel.isConnected);
+    sel.click();
+    await sleep(20);
+    check('s69h: ...and selecting it takes', card(1).classList.contains('selected') && card(1).querySelector('.bnote-sel').checked, card(1).className);
+    dom.window.close();
+  }
+}
+
 console.log(failures === 0 ? 'ALL SCENARIOS PASSED' : failures + ' FAILURES');
 process.exit(failures ? 1 : 0);

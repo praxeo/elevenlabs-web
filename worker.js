@@ -3647,12 +3647,14 @@ right lower quadrant"></textarea>
   }
 
   let statusIsBootHint = true; // the HTML boot hint is still showing (no setStatus yet)
+  let statusSeq = 0;           // bumped by every setStatus (a held note status checks it)
   // headline (optional): what the phone layout's headline says for an "ok"
   // status instead of DONE — "SAVED" when the note stayed on the phone, which
   // is a success but not a delivery. Tied to THIS status: any later setStatus
   // without one drops it.
   function setStatus(msg, cls, headline, mark) {
     statusIsBootHint = false;
+    statusSeq++;
     statusEl.className = "status " + (cls || "");
     statusEl.textContent = msg;
     lastStatusCls = cls || "";
@@ -4869,8 +4871,66 @@ right lower quadrant"></textarea>
   // under a caret (the blur re-renders), locked while a take runs.
   const DESK_NOTES_PAGE = 10;
   let deskNotesExpanded = false;
+
+  // A click on a note's button is lost if the list is rebuilt between the
+  // press and the release: a browser fires "click" only when both land on the
+  // SAME element. Pressing a button takes the focus off a note (one being
+  // edited, or the one the window put the focus back on when it came back
+  // from Cerner), and that blur rebuilds the list — so Copy, Add to this,
+  // Report, Send and Delete did nothing, silently, whenever a note had the
+  // focus (2026-12-14, the owner: "Copy button doesn't work"). So neither
+  // list is rebuilt while a press on it is in progress: the rebuild waits
+  // until the click is over (the next tick, after a checkbox's change too),
+  // shortly after a release that made no click (a touch's click follows its
+  // release), at once on a cancelled press, and never past
+  // NOTES_PRESS_MAX_MS from the press (a release that went to another window).
+  const NOTES_PRESS_AFTER_UP_MS = 600;
+  const NOTES_PRESS_MAX_MS = 2000;
+  let notesPressed = false;
+  let notesRenderHeld = false;
+  let notesPressTimer = null;
+  function notesPressHolds() {
+    if (!notesPressed) return false;
+    notesRenderHeld = true;
+    return true;
+  }
+  function notesPressRelease() {
+    if (notesPressTimer) { clearTimeout(notesPressTimer); notesPressTimer = null; }
+    if (!notesPressed) return;
+    notesPressed = false;
+    if (notesRenderHeld) { notesRenderHeld = false; renderPhoneNotes(); }
+    var held = notesHeldStatus;
+    notesHeldStatus = null;
+    // Never over a take that started meanwhile (its status owns the line).
+    if (held && !sessionBusy() && (held.cls === "warn" || held.seq === statusSeq)) setStatus(held.msg, held.cls);
+  }
+  // The status line a note's blur writes (its edit saved, or refused) waits
+  // for the press too: the line sits above the notes, and a change in its
+  // height moves the pressed button from under the pointer, which loses the
+  // click just as a rebuild does. Said once the press is over — unless the
+  // click said something itself ("Copied", "ADDED to…"); a warning always.
+  let notesHeldStatus = null;
+  function setNoteEditStatus(msg, cls) {
+    if (!notesPressed) { setStatus(msg, cls); return; }
+    notesHeldStatus = { msg: msg, cls: cls, seq: statusSeq };
+  }
+  function notesPressReleaseIn(ms) {
+    if (notesPressTimer) clearTimeout(notesPressTimer);
+    notesPressTimer = setTimeout(notesPressRelease, ms);
+  }
+  document.addEventListener("pointerdown", function (e) {
+    var t = e.target;
+    if (!t || !t.closest || !t.closest("#deskNotes, #bigNotes")) return;
+    notesPressed = true;
+    notesPressReleaseIn(NOTES_PRESS_MAX_MS);
+  }, true);
+  document.addEventListener("pointerup", function () { if (notesPressed) notesPressReleaseIn(NOTES_PRESS_AFTER_UP_MS); }, true);
+  document.addEventListener("pointercancel", function () { notesPressRelease(); }, true);
+  document.addEventListener("click", function () { if (notesPressed) notesPressReleaseIn(0); }, true);
+
   function renderDeskNotes() {
     if (!deskNotesEl) return;
+    if (notesPressHolds()) return;
     var ae = document.activeElement;
     if (ae && ae.classList && ae.classList.contains("bnote-text") && deskNotesEl.contains(ae)) return;
     var items = getHistory();
@@ -9794,6 +9854,9 @@ right lower quadrant"></textarea>
   function renderPhoneNotes() {
     renderDeskNotes(); // the desktop list shows the same notes; every caller refreshes both
     if (!bigNotesEl || !bigButtonActive()) return;
+    // A press on a note's button is in progress: rebuilding now would lose its
+    // click. The release re-renders (notesPressRelease).
+    if (notesPressHolds()) { updatePhoneChrome(); return; }
     // Never rebuild under a caret: that would drop the keyboard mid-word. The
     // blur handler re-renders once the edit is saved.
     var ae = document.activeElement;
@@ -9928,7 +9991,7 @@ right lower quadrant"></textarea>
         // An emptied note is not saved (a blank card helps nobody); Delete is
         // the way to remove one.
         el.textContent = original;
-        setStatus("A note can't be empty — use 🗑 to delete it.", "warn");
+        setNoteEditStatus("A note can't be empty — use 🗑 to delete it.", "warn");
       } else {
         var items = getHistory();
         var i = items.findIndex(function (it) { return it.createdAt === id; });
@@ -9948,7 +10011,7 @@ right lower quadrant"></textarea>
               items.unshift({ text: newText, createdAt: new Date(Math.max(Date.now(), isoMs(items[0] && items[0].createdAt) + 1)).toISOString(),
                               engine: items[i].engine, sendable: items[i].sendable, editedAt: new Date().toISOString() });
               saveHistoryItems(items);
-              setStatus("That note changed while you were editing it — your edit was saved as a NEW note; check both.", "warn");
+              setNoteEditStatus("That note changed while you were editing it — your edit was saved as a NEW note; check both.", "warn");
               renderHistory();
               setTimeout(function () { renderPhoneNotes(); }, 0);
               return;
@@ -9960,7 +10023,7 @@ right lower quadrant"></textarea>
           // may be followed straight away by a tap on another note).
           saveHistoryItems(items);
           // Neutral, not "ok": the green DONE is for text reaching a clipboard.
-          setStatus("Saved your edit to the note." + note +
+          setNoteEditStatus("Saved your edit to the note." + note +
             (items[i].sentAt && joinedSessionCode ? " It changed after it was sent — tap 📤 Send to update the desktop (the whole note replaces its copy)." : ""), "");
           renderHistory();
         }

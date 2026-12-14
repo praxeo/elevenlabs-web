@@ -16,7 +16,7 @@ that no longer exists.
 > a `Server-Timing` transport-vs-inference split (Advanced readout + TSV export, `?perf=1`),
 > the whole-window recording cue with title/favicon/badge, the AutoHotkey focus return +
 > always-on-top state bar + `MIN_HOLD` 350→200 ms, and the gate look-ahead (120 ms) with
-> release tail (80 ms). Covered by scenarios **43, 44, 45**.
+> release tail (80 ms; the look-ahead was removed 2026-11-21 and the tail raised to 150 ms 2026-12-06). Covered by scenarios **43, 44, 45**.
 >
 > **One regression worth remembering:** the capture tail leaves `recording` true while the
 > delay line drains, and the F14 branch tested `recording || stopRequested` *before*

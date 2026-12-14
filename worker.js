@@ -3348,11 +3348,13 @@ right lower quadrant"></textarea>
   // [ACCURACY] Capture tail: keep recording this long past the PTT release so
   // a fast let-go cannot truncate the last syllable. (Until 2026-11-21 a
   // 120 ms gate look-ahead added to it; with no gate there is nothing to look
-  // ahead of.) 250 ms since 2026-12-06 (it was 80): the owner's saved takes
-  // showed short dictations whose last word came back wrong or missing, and
-  // a let-go on the last syllable is the common way to clip one. Each take
-  // lands ~0.17 s later than with 80 ms.
-  const RELEASE_TAIL_MS = 250;
+  // ahead of.) 150 ms since 2026-12-14 (80 until 2026-12-06, then briefly
+  // 250): the owner's saved takes showed short dictations whose last word
+  // came back wrong or missing, about 1 in 15 with speech-level sound still
+  // running into the end of the recording, and a let-go on the last syllable
+  // is the common way to clip one. The owner chose 150 over 250 (each take
+  // lands ~0.07 s later than with 80 ms, not ~0.17 s).
+  const RELEASE_TAIL_MS = 150;
   const HOTKEY_TAP_MS      = 400;   // press shorter than this = tap (toggle); longer = hold (PTT)
   const CTX_INTERRUPT_GRACE_MS = 400; // an AudioContext must stay non-"running" THIS long mid-dictation before alarming — iOS fires spurious interrupted->running blips that drop no audio; only a sustained interruption (which freezes the analyser + loses speech) is real
 
@@ -7492,7 +7494,7 @@ right lower quadrant"></textarea>
     const pressMs = (pressEnd && pressStartedAt) ? Math.max(0, pressEnd - pressStartedAt) : recMs;
     // The recording runs the capture tail past the release, so it is judged
     // without it: a 0.8 s click must not turn into a failed dictation because
-    // the recorder kept listening for 250 ms after the let-go.
+    // the recorder kept listening for the capture tail after the let-go.
     const quietTap = !unexpected && !micAlarmFired && recMs > 0 && recMs < QUIET_TAP_MS + captureTailMs() &&
                      pressMs < QUIET_TAP_MS && !(noSignal && bigButtonActive());
 

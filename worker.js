@@ -1,4 +1,5 @@
 import { KEYTERM_PRESETS } from './keyterms.js';
+import { REVIEW_HTML } from './review.js';
 
 // Durable Object: one room per session code. The Worker posts transcript events
 // here (fire-and-forget); desktop listeners receive them over a WebSocket.
@@ -251,6 +252,20 @@ export default {
       return handleReports(request, env, url);
     }
 
+    // Proofreading the saved takes (2026-12-07): the page, and its API.
+    if (url.pathname === "/review") {
+      // Another site must not frame it (a hidden frame could click Unusable).
+      return new Response(REVIEW_HTML, {
+        headers: {
+          "content-type": "text/html; charset=utf-8", "cache-control": "no-store",
+          "content-security-policy": "frame-ancestors 'none'", "x-frame-options": "DENY", "x-content-type-options": "nosniff",
+        },
+      });
+    }
+    if (url.pathname === "/api/review/takes" || url.pathname.startsWith("/api/review/takes/")) {
+      return handleReview(request, env, url);
+    }
+
     if (url.pathname === "/" || url.pathname === "/index.html") {
       // Shared mode is on when both the master API key and a passphrase are set
       const sharedMode = Boolean(env && env.ELEVENLABS_API_KEY && env.APP_PASSPHRASE);
@@ -424,6 +439,14 @@ const STT_MODEL_ID = "scribe_v2_medical";
 // MVC) and worse on some long-take medical terms (spondylodiscitis, pleuritic,
 // "status post"), so it is a choice for the clinician to try.
 const STT_V3_MODEL_ID = "scribe_v3";
+// A fixed sampling seed on every ElevenLabs request (both models, both routes),
+// so a take and its re-runs ask for the same sampling. ElevenLabs calls it best
+// effort: v2 Medical still re-transcribes some takes differently at temperature
+// 0 (21 of the owner's 232 saved takes on a second pass; a 13 s test clip run 5
+// times came back in 2 versions with this seed, 3 without). It changes no
+// accuracy and costs nothing. Changing the number makes old saved takes'
+// re-runs non-comparable, so leave it.
+const STT_SEED = 1;
 const ELEVENLABS_STT_URL = "https://api.elevenlabs.io/v1/speech-to-text";
 const STT_MIN_AUDIO_BYTES = 1024;
 const STT_MAX_AUDIO_BYTES = 25 * 1024 * 1024;
@@ -452,6 +475,7 @@ function sttUpstreamFields(get, model) {
     fields.push(["diarize", "false"], ["num_speakers", "1"]);
   }
   fields.push(["temperature", "0"]);
+  fields.push(["seed", String(STT_SEED)]);
 
   // Word-granular timestamps guarantee the words[] array (with speaker_id)
   // the client needs to drop other speakers; otherwise honor the client's ask.
@@ -795,7 +819,7 @@ function streamFrameReader(body) {
 
 // ───── Choosing the service, and backing it up when it is slow or failing ─────
 // Four services can transcribe a take: ElevenLabs Scribe v2 Medical (the
-// default), Soniox (stt-async-v5), OpenAI gpt-transcribe and Mistral Voxtral
+// default), Soniox (stt-async-v6), OpenAI gpt-transcribe and Mistral Voxtral
 // Small Transcribe 3 (voxtral-small-transcribe-3-0). The client picks
 // the MAIN service and a BACKUP (Options, per device, sent as stt_primary /
 // stt_backup; an old client that sends neither gets ElevenLabs backed up by
@@ -829,7 +853,11 @@ const STT_SERVICE_NAMES = { elevenlabs: "ElevenLabs", scribe_v3: "Scribe v3", so
 // has a key for (Mistral replaced Soniox as the default on 2026-09-29).
 const STT_DEFAULT_BACKUPS = ["mistral", "soniox", "openai"];
 const SONIOX_API_URL = "https://api.soniox.com/v1";
-const SONIOX_MODEL = "stt-async-v5";
+// Pinned, never an alias, like Mistral's: stt-async-v6 (2026-11-03) replaced
+// stt-async-v5, which Soniox retires on 2026-12-15 by routing it to v6 without
+// notice. v6 writes spoken commands ("period", "new line") as words and money
+// as spoken ("15 dollars"); nothing here rewrites either.
+const SONIOX_MODEL = "stt-async-v6";
 const OPENAI_STT_URL = "https://api.openai.com/v1/audio/transcriptions";
 const OPENAI_STT_MODEL = "gpt-transcribe";
 // Context only, never a vocabulary list: OpenAI warns its keywords can make
@@ -855,7 +883,40 @@ const FALLBACK_AFTER_PER_AUDIO_S_MS = 40;   // ...longer for a long take (Eleven
 const FALLBACK_AFTER_MAX_MS = 20000;
 const SONIOX_POLL_MS = [150, 250, 350, 500, 700, 900, 1000]; // then every 1000 ms
 const SONIOX_POLL_MAX = 30;                 // with the other calls, well under a Worker's subrequest limit
-const SONIOX_TERMS_MAX_CHARS = 6000;        // Soniox's whole context limit is ~10,000 characters
+const SONIOX_TERMS_MAX_CHARS = 6000;        // the keyterms' share of Soniox's context (see SONIOX_CONTEXT_MAX_CHARS)
+// What Soniox is told about every take besides its keyterms, laid out as
+// Soniox's context guide asks (2026-12): `general` = 2 to 8 short facts, the
+// domain first (names alone do not say what the audio is about); `text` =
+// background that mentions the kinds of words the audio will use; `terms` =
+// the take's keyterms, spelled our way. Generic clinical background, because
+// the client does not say which specialty a take is from. It names KINDS of
+// words and standard chart phrases, never a sentence to expect: the model
+// leans toward what the context names, and a note must hold only what was said.
+const SONIOX_CONTEXT_GENERAL = [
+  { key: "domain", value: "clinical medicine" },
+  { key: "topic", value: "patient chart documentation" },
+  { key: "setting", value: "dictation into an electronic health record" },
+  { key: "speaker", value: "physician or other clinician" },
+  { key: "note types", value: "H&P, ED note, progress note, consult, procedure note, discharge summary" },
+];
+const SONIOX_CONTEXT_TEXT = [
+  "A clinician dictates part of a patient's chart note, from a few words to several minutes at a time, to be pasted into the medical record.",
+  "",
+  "## Vocabulary to expect",
+  "- Diagnoses, symptoms and anatomy",
+  "- Medications with doses, routes and frequencies",
+  "- Vital signs, lab values and imaging findings",
+  "- Procedures, devices, wounds and their measurements",
+  "- Standard chart phrases: history of, status post, denies, positive for, negative for, no acute distress, within normal limits, unremarkable, follow up",
+  "- Common abbreviations: CBC, BMP, CMP, CT, MRI, EKG, IV, PO, PRN",
+  "",
+  "## Note sections",
+  "Chief complaint; history of present illness; past medical, surgical, social and family history; medications; allergies; review of systems; physical exam; labs and imaging; medical decision making; assessment and plan; disposition",
+].join("\n");
+// The whole context as JSON. Soniox refuses a context over 8,000 tokens
+// (about 10,000 characters) with invalid_request, which would fail the take
+// at Soniox, so the keyterms get what is left under this after the rest.
+const SONIOX_CONTEXT_MAX_CHARS = 9000;
 const SONIOX_CLEANUP_TRIES = 5;
 const JSON_CT = "application/json; charset=utf-8";
 
@@ -1222,6 +1283,8 @@ async function archiveTake(env, t) {
       first_error: prev ? (prev.first_error || (prev.ok ? null : prev.error)) || null : null,
       // what the service that answered (else the main service) was sent
       keyterms: keytermsSentTo(provider || t.plan.primary, t.get),
+      // the sampling seed it was sent (ElevenLabs only), for a like-for-like re-run
+      seed: ["elevenlabs", "scribe_v3"].includes(provider || t.plan.primary) ? STT_SEED : null,
       diarize: t.get("diarize") === "true",
       noise_suppression: archiveBool(t.get("noise_suppression")),
       echo_cancel: archiveBool(t.get("echo_cancel")),
@@ -1356,19 +1419,22 @@ function sonioxRequest(fileId, get) {
   } catch {
     keyterms = [];
   }
+  const context = {
+    general: SONIOX_CONTEXT_GENERAL.map((g) => ({ key: g.key, value: g.value })),
+    text: SONIOX_CONTEXT_TEXT,
+  };
+  // The keyterms in the client's order (custom, then the checked lists, then
+  // the always-on ones), as many as fit; ',"terms":[]' is 11 characters and
+  // each term costs its JSON length plus a comma.
+  const room = Math.min(SONIOX_TERMS_MAX_CHARS, SONIOX_CONTEXT_MAX_CHARS - JSON.stringify(context).length - 11);
   const terms = [];
   let chars = 0;
   for (const term of sanitizeKeyterms(keyterms, { maxChars: 49, maxWords: 5, maxTerms: 1000 })) {
-    if (chars + term.length + 4 > SONIOX_TERMS_MAX_CHARS) break;
+    const cost = JSON.stringify(term).length + 1;
+    if (chars + cost > room) break;
     terms.push(term);
-    chars += term.length + 4;
+    chars += cost;
   }
-  const context = {
-    general: [
-      { key: "domain", value: "Healthcare" },
-      { key: "topic", value: "A clinician dictating a medical note" },
-    ],
-  };
   if (terms.length) context.terms = terms;
   return {
     model: SONIOX_MODEL,
@@ -1538,19 +1604,40 @@ function reportStr(v, max) {
   return t ? t.slice(0, max) : null;
 }
 
-async function handleReports(request, env, url) {
+// The access code in the x-app-auth header (constant-time), for the owner's
+// own data routes (reports, proofreading — every saved recording and its
+// text). Returns the refusal, or null to go on. The same per-IP budgets as the
+// phone link, with one difference: an address that has spent its fail budget
+// is refused OUTRIGHT for the rest of the window, the right code included. A
+// 429 for a wrong guess beside a 200 for the right one would only tell a
+// guesser when to stop. The owner never fails the check, so never meets it.
+async function accessCodeRefusal(request, env, noCodeMsg) {
   const pass = ((env && env.APP_PASSPHRASE) || "").trim();
-  if (!pass) return json({ error: "Reports need the shared access code, and this server has none." }, 403);
+  if (!pass) return json({ error: noCodeMsg }, 403);
   const ip = request.headers.get("cf-connecting-ip") || "?";
+  if (await overGlobalRateLimit(env && env.SESSION_RL, ip)) return rateLimited429();
+  const bucket = linkRateBucket(ip);
+  bucket.total++;
+  if (bucket.total > LINK_RL_MAX_PER_IP || bucket.fails > LINK_RL_FAILS_PER_IP) return rateLimited429();
   const given = String(request.headers.get("x-app-auth") || "").trim();
   if (!given || !safeEqual(given, pass)) {
-    const bucket = linkRateBucket(ip);
     bucket.fails++;
-    if (await overGlobalRateLimit(env && env.SESSION_FAIL_RL, ip) || bucket.fails > LINK_RL_FAILS_PER_IP) {
+    if (await overGlobalRateLimit(env && env.SESSION_FAIL_RL, ip)) {
+      // The global count is over (guesses spread across isolates): lock this
+      // isolate's door too, since the global limiter cannot be asked again
+      // without spending another try.
+      bucket.fails = Math.max(bucket.fails, LINK_RL_FAILS_PER_IP + 1);
       return rateLimited429();
     }
+    if (bucket.fails > LINK_RL_FAILS_PER_IP) return rateLimited429();
     return json({ error: "Invalid or missing access code." }, 401);
   }
+  return null;
+}
+
+async function handleReports(request, env, url) {
+  const refused = await accessCodeRefusal(request, env, "Reports need the shared access code, and this server has none.");
+  if (refused) return refused;
   const db = env && env.REPORTS_DB;
   if (!db || typeof db.prepare !== "function") {
     return json({ error: "Report storage is not set up on the server." }, 503);
@@ -1602,6 +1689,150 @@ async function handleReports(request, env, url) {
     return json({ error: "Not found" }, 404);
   } catch (e) {
     return json({ error: "Report storage failed: " + String((e && e.message) || e).slice(0, 200) }, 500);
+  }
+}
+
+// ───── Proofreading the saved takes (2026-12-07) ─────
+// The owner listens to each saved take (/review) and confirms or fixes its
+// transcript; the corrected text is the reference a training or A/B dataset is
+// built on (tools/export-dataset.mjs). Rules, do not weaken any:
+//   - The access code gates every verb (accessCodeRefusal); a BYO deploy has
+//     none, so it has no review either.
+//   - A review is its own object, reviews/<sha>.json, written ONLY here. The
+//     saved take (takes/<sha>.*) is read, never written, so a re-save of the
+//     same recording can never erase a review, and a review can never change
+//     what the service wrote.
+//   - The verdict is decided here, not by the page: the text as the service
+//     wrote it (whitespace aside) is "ok", anything else "fixed"; "unusable"
+//     keeps no reference text.
+//   - The Worker never logs a URL, header or body (PHI).
+const REVIEW_MAX_BYTES = 64 * 1024;
+const REVIEW_ID_RE = /^[0-9a-f]{64}$/;
+const REVIEW_AUDIO_FILE_RE = /^[0-9a-f]{64}\.(webm|mp4|ogg)$/;
+
+async function r2ListAll(bucket, prefix, include) {
+  const out = [];
+  let cursor;
+  for (let page = 0; page < 500; page++) {
+    const res = await bucket.list(Object.assign({ prefix, limit: 1000 }, cursor ? { cursor } : {}, include ? { include } : {}));
+    out.push(...((res && res.objects) || []));
+    if (!res || !res.truncated || !res.cursor) break;
+    cursor = res.cursor;
+  }
+  return out;
+}
+
+function reviewTidy(t) {
+  return String(t || "").replace(/\s+/g, " ").trim();
+}
+
+async function readJsonObject(bucket, key) {
+  const o = await bucket.get(key);
+  if (!o) return null;
+  return JSON.parse(await o.text());
+}
+
+async function handleReview(request, env, url) {
+  const refused = await accessCodeRefusal(request, env, "Proofreading needs the shared access code, and this server has none.");
+  if (refused) return refused;
+  const bucket = env && env.TAKES;
+  if (!bucket || typeof bucket.list !== "function" || typeof bucket.get !== "function") {
+    return json({ error: "Saved takes are not set up on the server." }, 503);
+  }
+  try {
+    const rest = url.pathname.slice("/api/review/takes".length);
+    if (rest === "" || rest === "/") {
+      if (request.method !== "GET") return json({ error: "Expected GET" }, 405);
+      const takes = (await r2ListAll(bucket, "takes/")).filter((o) => /\.json$/.test(o.key));
+      const reviews = await r2ListAll(bucket, "reviews/", ["customMetadata"]);
+      const verdictOf = new Map();
+      for (const o of reviews) {
+        const id = o.key.slice("reviews/".length).replace(/\.json$/, "");
+        let v = o.customMetadata && o.customMetadata.verdict;
+        if (!v) { try { v = ((await readJsonObject(bucket, o.key)) || {}).verdict; } catch {} }
+        if (v === "ok" || v === "fixed" || v === "unusable") verdictOf.set(id, v);
+      }
+      const at = (o) => (o.uploaded instanceof Date ? o.uploaded.getTime() : Date.parse(o.uploaded)) || 0;
+      takes.sort((a, b) => at(b) - at(a) || (a.key < b.key ? 1 : -1));
+      return json({
+        takes: takes.map((o) => {
+          const id = o.key.slice("takes/".length).replace(/\.json$/, "");
+          return { id, saved_at: at(o) ? new Date(at(o)).toISOString() : null, review: verdictOf.get(id) || null };
+        }),
+      });
+    }
+    const m = /^\/([^/]+)(\/audio)?$/.exec(rest);
+    if (!m) return json({ error: "Not found" }, 404);
+    let id = "";
+    try { id = decodeURIComponent(m[1]); } catch { id = ""; }
+    if (!REVIEW_ID_RE.test(id)) return json({ error: "That is not a saved take's id." }, 400);
+    const wantAudio = Boolean(m[2]);
+
+    if (request.method === "PUT" && !wantAudio) {
+      const raw = await request.text();
+      if (raw.length > REVIEW_MAX_BYTES) return json({ error: "Review too large." }, 413);
+      let r;
+      try { r = JSON.parse(raw); } catch { return json({ error: "Review is not valid JSON." }, 400); }
+      if (!r || typeof r !== "object") return json({ error: "Review is not valid JSON." }, 400);
+      const unusable = r.unusable === true;
+      // An empty reference would teach a model that speech is silence: a take
+      // with nothing usable to say is unusable, never an empty "correct".
+      if (!unusable && (typeof r.text !== "string" || !reviewTidy(r.text))) return json({ error: "Say what was said (text), or mark it unusable." }, 400);
+      const take = await readJsonObject(bucket, "takes/" + id + ".json");
+      if (!take) return json({ error: "No saved take with that id." }, 404);
+      const rawText = reviewTidy(take.text);
+      const text = unusable ? null : reviewTidy(r.text);
+      const review = {
+        v: 1,
+        id,
+        verdict: unusable ? "unusable" : (text === rawText ? "ok" : "fixed"),
+        text,
+        raw_text: rawText,
+        provider: take.provider || null,
+        model: take.model || null,
+        noisy: r.noisy === true,
+        reviewed_at: new Date().toISOString(),
+      };
+      await bucket.put("reviews/" + id + ".json", JSON.stringify(review), {
+        httpMetadata: { contentType: "application/json" },
+        customMetadata: { verdict: review.verdict },
+      });
+      return json({ ok: true, review });
+    }
+    if (request.method !== "GET") return json({ error: "Expected GET or PUT" }, 405);
+
+    const take = await readJsonObject(bucket, "takes/" + id + ".json");
+    if (!take) return json({ error: "No saved take with that id." }, 404);
+    if (wantAudio) {
+      const file = String(take.audio_file || "");
+      if (!REVIEW_AUDIO_FILE_RE.test(file) || file.slice(0, 64) !== id) return json({ error: "The take names no audio file." }, 404);
+      const a = await bucket.get("takes/" + file);
+      if (!a) return json({ error: "The take's audio is missing." }, 404);
+      // Typed from the file's own name (the container archiveTake read from the
+      // bytes), never the label the client sent, and never sniffed.
+      const type = "audio/" + file.slice(65);
+      return new Response(a.body, { headers: { "content-type": type, "cache-control": "no-store", "x-content-type-options": "nosniff" } });
+    }
+    let review = null;
+    try { review = await readJsonObject(bucket, "reviews/" + id + ".json"); } catch { review = null; }
+    const words = ((take.answer && Array.isArray(take.answer.words)) ? take.answer.words : [])
+      .filter((w) => w && w.type !== "spacing" && w.type !== "audio_event" && typeof w.text === "string")
+      .map((w) => ({ text: w.text, start: w.start, end: w.end, speaker_id: w.speaker_id || null }));
+    return json({
+      id,
+      saved_at: take.saved_at || null,
+      rec_ms: take.rec_ms || null,
+      ok: take.ok !== false,
+      error: take.error || null,
+      provider: take.provider || null,
+      model: take.model || null,
+      text: take.text == null ? "" : String(take.text),
+      words,
+      audio_type: take.audio_type || null,
+      review,
+    });
+  } catch (e) {
+    return json({ error: "Saved takes could not be read: " + String((e && e.message) || e).slice(0, 200) }, 500);
   }
 }
 
@@ -1900,6 +2131,7 @@ const INDEX_HTML = `<!doctype html>
     #pairPhoneBtn.linkdown { color: var(--danger); border-color: var(--danger); }
 
     .hint { color: var(--muted); font-size: 12.5px; margin-top: 6px; }
+    .hint a { color: var(--accent); }
     .history-item { border-top: 1px solid var(--line); padding: 12px 0; }
     .history-meta { color: var(--muted); font-size: 12px; margin-bottom: 6px; }
     .history-text { white-space: pre-wrap; font-size: 14px; }
@@ -1913,6 +2145,7 @@ const INDEX_HTML = `<!doctype html>
     }
     .checkbox input { width: 16px; height: 16px; margin: 2px 0 0; padding: 0; flex: none; }
     .checkbox small.hint { display: block; margin-top: 2px; }
+    #keytermOver { color: var(--warn); font-weight: 600; }
     .pill {
       display: inline-block; margin-left: 8px; padding: 2px 8px; border-radius: 999px;
       font-family: var(--font-readout); font-size: 11.5px; letter-spacing: 0.02em;
@@ -2411,7 +2644,7 @@ const INDEX_HTML = `<!doctype html>
           <select id="sttPrimary">
             <option value="elevenlabs" selected>ElevenLabs Scribe v2 Medical</option>
             <option value="scribe_v3">ElevenLabs Scribe v3</option>
-            <option value="soniox">Soniox (stt-async-v5)</option>
+            <option value="soniox">Soniox (stt-async-v6)</option>
             <option value="openai">OpenAI gpt-transcribe</option>
             <option value="mistral">Mistral Voxtral Small Transcribe 3</option>
           </select>
@@ -2487,6 +2720,7 @@ right lower quadrant"></textarea>
             <input type="checkbox" id="saveTakes" checked />
             <span>Save my dictations to the cloud for analysis<small class="hint">On by default. The recording and the service's raw text, kept on the server (access code only).</small></span>
           </label>
+          <div class="hint"><a href="/review" target="_blank" rel="noopener">Proofread the saved takes</a> &mdash; confirm or fix each one's text, for a dataset.</div>
           <label class="checkbox">
             <input type="checkbox" id="streamUpload" />
             <span>Upload while you dictate<small class="hint">Off by default. Chrome and Edge only; a streamed take that hangs is not sent again.</small></span>
@@ -2678,7 +2912,7 @@ right lower quadrant"></textarea>
   // time; ElevenLabs is always there). Booleans only.
   const STT_AVAILABLE    = (__STT_AVAILABLE__);
   const STT_NAMES        = { elevenlabs: "ElevenLabs", scribe_v3: "Scribe v3", soniox: "Soniox", openai: "OpenAI", mistral: "Mistral" };
-  const STT_LONG_NAMES   = { elevenlabs: "ElevenLabs Scribe v2 Medical", scribe_v3: "ElevenLabs Scribe v3", soniox: "Soniox (stt-async-v5)", openai: "OpenAI gpt-transcribe", mistral: "Mistral Voxtral Small Transcribe 3" };
+  const STT_LONG_NAMES   = { elevenlabs: "ElevenLabs Scribe v2 Medical", scribe_v3: "ElevenLabs Scribe v3", soniox: "Soniox (stt-async-v6)", openai: "OpenAI gpt-transcribe", mistral: "Mistral Voxtral Small Transcribe 3" };
   // Deployer-curated keyterm lists (pre-sanitized), injected at serve time.
   const KEYTERM_PRESETS  = (__KEYTERM_PRESETS__);
 
@@ -3114,11 +3348,12 @@ right lower quadrant"></textarea>
   // [ACCURACY] Capture tail: keep recording this long past the PTT release so
   // a fast let-go cannot truncate the last syllable. (Until 2026-11-21 a
   // 120 ms gate look-ahead added to it; with no gate there is nothing to look
-  // ahead of, and every take lands that much sooner.) 80 -> 150 ms on
-  // 2026-12-06: in the saved takes, about 1 in 15 still had speech-level
-  // sound running into the very end of the recording (a trailing "-itis",
-  // "exam"), two of them among the misheard ones. Costs ~70 ms per take;
-  // 200 ms was judged too much.
+  // ahead of.) 150 ms since 2026-12-14 (80 until 2026-12-06, then briefly
+  // 250): the owner's saved takes showed short dictations whose last word
+  // came back wrong or missing, about 1 in 15 with speech-level sound still
+  // running into the end of the recording, and a let-go on the last syllable
+  // is the common way to clip one. The owner chose 150 over 250 (each take
+  // lands ~0.07 s later than with 80 ms, not ~0.17 s).
   const RELEASE_TAIL_MS = 150;
   const HOTKEY_TAP_MS      = 400;   // press shorter than this = tap (toggle); longer = hold (PTT)
   const CTX_INTERRUPT_GRACE_MS = 400; // an AudioContext must stay non-"running" THIS long mid-dictation before alarming — iOS fires spurious interrupted->running blips that drop no audio; only a sustained interruption (which freezes the analyser + loses speech) is real
@@ -3277,6 +3512,10 @@ right lower quadrant"></textarea>
   // Batch keyterm caps (the Worker re-enforces these server-side too)
   const BATCH_KEYTERM_MAX_CHARS    = 49;
   const BATCH_KEYTERM_MAX_TERMS    = 1000;
+  // Over this many keyterms ElevenLabs bills every request as at least 20 s of
+  // audio (on top of the 20 % keyterm surcharge): with takes of a few seconds,
+  // several times the cost. The Vocabulary hint counts toward it and warns past it.
+  const KEYTERM_BILLING_FLOOR      = 100;
 
   const STORE_KEY              = "scribe_v2_transcripts_v9";
   const SETTINGS_KEY           = "scribe_v2_settings_v9";
@@ -3410,12 +3649,14 @@ right lower quadrant"></textarea>
   }
 
   let statusIsBootHint = true; // the HTML boot hint is still showing (no setStatus yet)
+  let statusSeq = 0;           // bumped by every setStatus (a held note status checks it)
   // headline (optional): what the phone layout's headline says for an "ok"
   // status instead of DONE — "SAVED" when the note stayed on the phone, which
   // is a success but not a delivery. Tied to THIS status: any later setStatus
   // without one drops it.
   function setStatus(msg, cls, headline, mark) {
     statusIsBootHint = false;
+    statusSeq++;
     statusEl.className = "status " + (cls || "");
     statusEl.textContent = msg;
     lastStatusCls = cls || "";
@@ -3576,11 +3817,18 @@ right lower quadrant"></textarea>
     let alwaysCount = 0;
     for (const p of KEYTERM_PRESETS) { if (p.always) alwaysCount += p.terms.length; }
     const bt = effectiveKeyterms(BATCH_KEYTERM_MAX_CHARS, BATCH_KEYTERM_MAX_TERMS).length;
+    const over = bt > KEYTERM_BILLING_FLOOR;
     keytermHintEl.innerHTML =
       "Scribe biases toward these terms (one per line) plus the checked lists" +
       (alwaysCount ? " and " + alwaysCount + " built-in clinical terms that every device sends" : "") + ". " +
       "<strong>Keyterms add ~20 % to cost.</strong> " +
-      "Batch sends " + bt + " / 1000 (each &lt; 50 chars).";
+      (over
+        ? "<span id='keytermOver'>&#9888; Sends " + bt + " terms. Over " + KEYTERM_BILLING_FLOOR +
+          ", ElevenLabs bills every take as at least 20 s, so a 3 s take costs about 7 times as much." +
+          " Uncheck a list or remove terms to get back to " + KEYTERM_BILLING_FLOOR + ".</span>"
+        : "Sends " + bt + " of " + KEYTERM_BILLING_FLOOR + " terms (past " + KEYTERM_BILLING_FLOOR +
+          ", every take is billed as at least 20 s).");
+    keytermHintEl.classList.toggle("over", over);
   }
 
   /* ───── Mic gain label ───── */
@@ -4625,8 +4873,66 @@ right lower quadrant"></textarea>
   // under a caret (the blur re-renders), locked while a take runs.
   const DESK_NOTES_PAGE = 10;
   let deskNotesExpanded = false;
+
+  // A click on a note's button is lost if the list is rebuilt between the
+  // press and the release: a browser fires "click" only when both land on the
+  // SAME element. Pressing a button takes the focus off a note (one being
+  // edited, or the one the window put the focus back on when it came back
+  // from Cerner), and that blur rebuilds the list — so Copy, Add to this,
+  // Report, Send and Delete did nothing, silently, whenever a note had the
+  // focus (2026-12-14, the owner: "Copy button doesn't work"). So neither
+  // list is rebuilt while a press on it is in progress: the rebuild waits
+  // until the click is over (the next tick, after a checkbox's change too),
+  // shortly after a release that made no click (a touch's click follows its
+  // release), at once on a cancelled press, and never past
+  // NOTES_PRESS_MAX_MS from the press (a release that went to another window).
+  const NOTES_PRESS_AFTER_UP_MS = 600;
+  const NOTES_PRESS_MAX_MS = 2000;
+  let notesPressed = false;
+  let notesRenderHeld = false;
+  let notesPressTimer = null;
+  function notesPressHolds() {
+    if (!notesPressed) return false;
+    notesRenderHeld = true;
+    return true;
+  }
+  function notesPressRelease() {
+    if (notesPressTimer) { clearTimeout(notesPressTimer); notesPressTimer = null; }
+    if (!notesPressed) return;
+    notesPressed = false;
+    if (notesRenderHeld) { notesRenderHeld = false; renderPhoneNotes(); }
+    var held = notesHeldStatus;
+    notesHeldStatus = null;
+    // Never over a take that started meanwhile (its status owns the line).
+    if (held && !sessionBusy() && (held.cls === "warn" || held.seq === statusSeq)) setStatus(held.msg, held.cls);
+  }
+  // The status line a note's blur writes (its edit saved, or refused) waits
+  // for the press too: the line sits above the notes, and a change in its
+  // height moves the pressed button from under the pointer, which loses the
+  // click just as a rebuild does. Said once the press is over — unless the
+  // click said something itself ("Copied", "ADDED to…"); a warning always.
+  let notesHeldStatus = null;
+  function setNoteEditStatus(msg, cls) {
+    if (!notesPressed) { setStatus(msg, cls); return; }
+    notesHeldStatus = { msg: msg, cls: cls, seq: statusSeq };
+  }
+  function notesPressReleaseIn(ms) {
+    if (notesPressTimer) clearTimeout(notesPressTimer);
+    notesPressTimer = setTimeout(notesPressRelease, ms);
+  }
+  document.addEventListener("pointerdown", function (e) {
+    var t = e.target;
+    if (!t || !t.closest || !t.closest("#deskNotes, #bigNotes")) return;
+    notesPressed = true;
+    notesPressReleaseIn(NOTES_PRESS_MAX_MS);
+  }, true);
+  document.addEventListener("pointerup", function () { if (notesPressed) notesPressReleaseIn(NOTES_PRESS_AFTER_UP_MS); }, true);
+  document.addEventListener("pointercancel", function () { notesPressRelease(); }, true);
+  document.addEventListener("click", function () { if (notesPressed) notesPressReleaseIn(0); }, true);
+
   function renderDeskNotes() {
     if (!deskNotesEl) return;
+    if (notesPressHolds()) return;
     var ae = document.activeElement;
     if (ae && ae.classList && ae.classList.contains("bnote-text") && deskNotesEl.contains(ae)) return;
     var items = getHistory();
@@ -7186,7 +7492,10 @@ right lower quadrant"></textarea>
     // to its RELEASE: a click whose mic took a second to start is still a click.
     const pressEnd = pressEndedAt || recEndedAt;
     const pressMs = (pressEnd && pressStartedAt) ? Math.max(0, pressEnd - pressStartedAt) : recMs;
-    const quietTap = !unexpected && !micAlarmFired && recMs > 0 && recMs < QUIET_TAP_MS &&
+    // The recording runs the capture tail past the release, so it is judged
+    // without it: a 0.8 s click must not turn into a failed dictation because
+    // the recorder kept listening for the capture tail after the let-go.
+    const quietTap = !unexpected && !micAlarmFired && recMs > 0 && recMs < QUIET_TAP_MS + captureTailMs() &&
                      pressMs < QUIET_TAP_MS && !(noSignal && bigButtonActive());
 
     // A take that short which held only silence (the desktop mic delivered
@@ -9547,6 +9856,9 @@ right lower quadrant"></textarea>
   function renderPhoneNotes() {
     renderDeskNotes(); // the desktop list shows the same notes; every caller refreshes both
     if (!bigNotesEl || !bigButtonActive()) return;
+    // A press on a note's button is in progress: rebuilding now would lose its
+    // click. The release re-renders (notesPressRelease).
+    if (notesPressHolds()) { updatePhoneChrome(); return; }
     // Never rebuild under a caret: that would drop the keyboard mid-word. The
     // blur handler re-renders once the edit is saved.
     var ae = document.activeElement;
@@ -9681,7 +9993,7 @@ right lower quadrant"></textarea>
         // An emptied note is not saved (a blank card helps nobody); Delete is
         // the way to remove one.
         el.textContent = original;
-        setStatus("A note can't be empty — use 🗑 to delete it.", "warn");
+        setNoteEditStatus("A note can't be empty — use 🗑 to delete it.", "warn");
       } else {
         var items = getHistory();
         var i = items.findIndex(function (it) { return it.createdAt === id; });
@@ -9701,7 +10013,7 @@ right lower quadrant"></textarea>
               items.unshift({ text: newText, createdAt: new Date(Math.max(Date.now(), isoMs(items[0] && items[0].createdAt) + 1)).toISOString(),
                               engine: items[i].engine, sendable: items[i].sendable, editedAt: new Date().toISOString() });
               saveHistoryItems(items);
-              setStatus("That note changed while you were editing it — your edit was saved as a NEW note; check both.", "warn");
+              setNoteEditStatus("That note changed while you were editing it — your edit was saved as a NEW note; check both.", "warn");
               renderHistory();
               setTimeout(function () { renderPhoneNotes(); }, 0);
               return;
@@ -9713,7 +10025,7 @@ right lower quadrant"></textarea>
           // may be followed straight away by a tap on another note).
           saveHistoryItems(items);
           // Neutral, not "ok": the green DONE is for text reaching a clipboard.
-          setStatus("Saved your edit to the note." + note +
+          setNoteEditStatus("Saved your edit to the note." + note +
             (items[i].sentAt && joinedSessionCode ? " It changed after it was sent — tap 📤 Send to update the desktop (the whole note replaces its copy)." : ""), "");
           renderHistory();
         }

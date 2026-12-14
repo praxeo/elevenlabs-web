@@ -478,6 +478,17 @@ console.log('--- scenario 60: a short take that heard nothing ends quietly ---')
   check('s60c: a short take whose upload failed is LOUD', statusCls().includes('err') && /FAILED/.test(status()), status());
   check('s60c: ...with the fail beep', failBeep60(), vibes60.join(' '));
   check('s60c: ...and FAILED in the title', doc.title.includes('FAILED') && !doc.title.includes('Too short'), doc.title);
+
+  // 60d (2026-12-06): the capture tail is 150 ms, so a 0.9 s click RECORDS
+  // just over a second. It is still a click: the recording is judged without
+  // the tail, and the press (under a second) decides.
+  fetchQueue.push({ status: 200, body: { text: '' } });
+  doc.getElementById('recordBtn').click();
+  await sleep(900);
+  doc.getElementById('recordBtn').click();
+  await sleep(600);
+  check('s60d: a 0.9 s click (recording just over a second with the 150 ms tail) still ends quietly',
+    /Too short/.test(status()) && !statusCls().includes('err'), status() + ' / ' + statusCls());
   delete w.navigator.vibrate;
   micRms = 0.05;
 }
@@ -829,6 +840,38 @@ check('unchecking removes preset terms from the next call', !ktD.includes(p1Term
 check('always-on terms survive with box empty and nothing checked', alwaysTerms.every((t) => ktD.includes(t)), ktD.length + ' terms');
 check('box empty + nothing checked sends ONLY the always-on terms',
   ktD.length === new Set(alwaysTerms.map((t) => t.toLowerCase())).size, ktD.length + ' terms');
+
+// The Vocabulary hint counts toward the 100-term billing floor (over 100
+// keyterms, ElevenLabs bills every request as at least 20 s) and warns past it.
+const ktBox = doc.getElementById('keyterms');
+const ktHint = doc.getElementById('keytermHint');
+ktBox.dispatchEvent(new w.Event('input'));
+const alwaysN = new Set(alwaysTerms.map((t) => t.toLowerCase())).size;
+check('s18: the hint counts the terms sent toward 100',
+  ktHint.textContent.includes('Sends ' + alwaysN + ' of 100 terms') && /at least 20 s/.test(ktHint.textContent) &&
+  !doc.getElementById('keytermOver') && !ktHint.classList.contains('over'), ktHint.textContent);
+const bigList = optional.slice().sort((a, b) => b.terms.length - a.terms.length)[0];
+const bigBox = doc.querySelector('input[data-preset="' + bigList.id + '"]');
+bigBox.click();
+const bigN = new Set(alwaysTerms.concat(bigList.terms).map((t) => t.toLowerCase())).size;
+const ktOver = doc.getElementById('keytermOver');
+check('s18: checking a list that crosses 100 warns: the count, the 20 s billing, what to do',
+  bigN > 100 && !!ktOver && ktHint.classList.contains('over') && ktOver.textContent.includes('Sends ' + bigN + ' terms') &&
+  /bills every take as at least 20 s/.test(ktOver.textContent) && /Uncheck a list or remove terms/.test(ktOver.textContent),
+  bigN + ' | ' + ktHint.textContent);
+bigBox.click();
+check('s18: unchecking it takes the warning away',
+  !doc.getElementById('keytermOver') && !ktHint.classList.contains('over') && ktHint.textContent.includes('Sends ' + alwaysN + ' of 100'), ktHint.textContent);
+ktBox.value = Array.from({ length: 101 - alwaysN }, (_, i) => 'customterm' + i).join('\n');
+ktBox.dispatchEvent(new w.Event('input'));
+check('s18: typed terms count too: one past 100 warns',
+  !!doc.getElementById('keytermOver') && doc.getElementById('keytermOver').textContent.includes('Sends 101 terms'), ktHint.textContent);
+ktBox.value = Array.from({ length: 100 - alwaysN }, (_, i) => 'customterm' + i).join('\n');
+ktBox.dispatchEvent(new w.Event('input'));
+check('s18: exactly 100 does not warn', !doc.getElementById('keytermOver') && ktHint.textContent.includes('Sends 100 of 100'), ktHint.textContent);
+ktBox.value = '';
+ktBox.dispatchEvent(new w.Event('input'));
+await sleep(400); // let the debounced settings save settle before the next scenario
 
 // ===== Scenario 19: phone mic session =====
 console.log('--- scenario 19: phone mic session ---');
@@ -2171,7 +2214,7 @@ console.log('--- scenario 25: big-button layout ---');
   pev(B.win, bigBtnB, 'pointerup', 22);
   await sleep(100); // upload in flight (batchDelayMs not yet elapsed)
   check('s25b: upload window renders WORKING, not a stale success', screenB() === 'busy', screenB());
-  await sleep(400); // failed upload lands
+  await sleep(650); // the 150 ms capture tail, then the 250 ms upload: the failure lands
   check('s25b: failed upload lands on the red screen', screenB() === 'fail', screenB());
   check('s25b: no-text upload failure copies the sentinel', B.win._clip === '##DICTATION_FAILED##', JSON.stringify(B.win._clip));
   B.batchFail = false;
@@ -2811,7 +2854,7 @@ console.log('--- scenario 29: batch-only product ---');
   check('s29: recording shows the live capture feedback (waveform + timer)', doc29.getElementById('recFeedback').style.display !== 'none');
   check('s29: no realtime WebSocket opens in batch mode', !socks29.some((s) => s.url.includes('/api/transcribe')));
   doc29.getElementById('recordBtn').click(); // stop -> capture tail -> upload -> deliver
-  await sleep(420); // past the capture tail (the 150 ms release tail, s45) and the upload
+  await sleep(420); // past the capture tail (the 150 ms release tail, s45)
   check('s29: capture feedback hides once recording ends', doc29.getElementById('recFeedback').style.display === 'none');
   check('s29: batch text reaches the clipboard', (w29._clip || '').includes('Batch note'), w29._clip);
   // The saved Hybrid engine migrated to Batch: the history entry is tagged batch
@@ -4448,8 +4491,8 @@ console.log('--- scenario 42c: client link auth + loud 401 ---');
   // 2026-11-21: no noise gate and no look-ahead. The graph is
   //   mic -> makeup gain -> high-pass -> destination (recorded)
   //                                 \-> analyser (read-only leaf)
-  // and the only capture shaping left is the fixed 150 ms release tail
-  // (80 ms until 2026-12-06).
+  // and the only capture shaping left is the fixed release tail (150 ms since
+  // 2026-12-14; 80 until 2026-12-06, then 250).
   check('s45: the look-ahead and release-tail sliders are gone', !doc45.getElementById('gateLookahead') && !doc45.getElementById('releaseTail'));
 
   micRms = 0.05;
@@ -4476,7 +4519,7 @@ console.log('--- scenario 42c: client link auth + loud 401 ---');
   check('s45: the status already shows the busy state during the tail',
     doc45.getElementById('status').textContent.includes('Stopping'), doc45.getElementById('status').textContent);
   await sleep(70);
-  check('s45: ...and still capturing 110 ms after release (past the old 80 ms tail)',
+  check('s45: ...and still capturing 110 ms after release (the tail is 150 ms, no longer 80)',
     recorder45 && recorder45.state === 'recording', recorder45 && recorder45.state);
   check('s45: not stopped yet at 110 ms', stopCount45 === 0, stopCount45);
   await sleep(260);
@@ -4503,7 +4546,7 @@ console.log('--- scenario 42c: client link auth + loud 401 ---');
   await sleep(30);
   check('s45: a saved release tail of 0 is ignored (still capturing at 30 ms)',
     recorder45 && recorder45.state === 'recording', recorder45 && recorder45.state);
-  await sleep(300);
+  await sleep(400);
   check('s45: ...and it stops exactly once after the fixed tail', stopCount45 === 1 && recorder45.state === 'inactive', stopCount45 + ' ' + recorder45.state);
   await sleep(600);
   check('s45: that take delivers too', (w45._clip || '').includes('Tail note'), w45._clip);
@@ -5041,6 +5084,7 @@ console.log('--- scenario 49: upstream request = scribe_v2_medical, shape unchan
     check('s49a: exactly one model_id field', f.getAll('model_id').length === 1, f.getAll('model_id').length);
     check('s49a: language_code stays en', f.get('language_code') === 'en', f.get('language_code'));
     check('s49a: temperature stays 0', f.get('temperature') === '0', f.get('temperature'));
+    check('s49a: a fixed sampling seed (1), exactly once', f.get('seed') === '1' && f.getAll('seed').length === 1, f.getAll('seed').join(','));
     check('s49a: desktop keeps diarize=false + num_speakers=1',
       f.get('diarize') === 'false' && f.get('num_speakers') === '1', f.get('diarize') + '/' + f.get('num_speakers'));
     check('s49a: word timestamps pass through', f.get('timestamps_granularity') === 'word', f.get('timestamps_granularity'));
@@ -5061,6 +5105,7 @@ console.log('--- scenario 49: upstream request = scribe_v2_medical, shape unchan
     check('s49b: diarize=true with no forced num_speakers',
       g.get('diarize') === 'true' && !g.has('num_speakers'), g.get('diarize') + '/' + g.get('num_speakers'));
     check('s49b: diarize keeps word timestamps (speaker_id per word)', g.get('timestamps_granularity') === 'word', g.get('timestamps_granularity'));
+    check('s49b: the diarize take carries the same seed', g.get('seed') === '1', g.get('seed'));
   } finally {
     globalThis.fetch = realFetch;
   }
@@ -5211,6 +5256,8 @@ console.log('--- scenario 50: /api/transcribe-stream (Worker) ---');
         JSON.stringify(streamFields) === JSON.stringify(batchFields), JSON.stringify(streamFields));
       check('s50b: ...on Scribe v2 Medical', streamFields[0] && streamFields[0][0] === 'model_id' && streamFields[0][1] === 'scribe_v2_medical',
         JSON.stringify(streamFields[0]));
+      check('s50b: ...with the same seed as the batch route',
+        streamFields.filter(([k]) => k === 'seed').map(([, v]) => v).join(',') === '1', JSON.stringify(streamFields.filter(([k]) => k === 'seed')));
     }
 
     // (c) the phone surface's diarize shape rides the stream too
@@ -6284,12 +6331,22 @@ console.log('--- scenario 54: the main service and its backup (Worker) ---');
     const up = sxCalls().find((c) => c.method === 'POST' && c.url.endsWith('/files'));
     check('s54b: Soniox gets the SAME audio, byte for byte', !!up && Buffer.compare(up.fileBytes, Buffer.from(audio54)) === 0, up && up.fileBytes.length);
     const cfg = (sxCalls().find((c) => c.config) || {}).config || {};
-    check('s54b: the job is stt-async-v5, English (strict), on that file',
-      cfg.model === 'stt-async-v5' && cfg.file_id === 'file-1' && JSON.stringify(cfg.language_hints) === '["en"]' && cfg.language_hints_strict === true,
+    check('s54b: the job is stt-async-v6, English (strict), on that file',
+      cfg.model === 'stt-async-v6' && cfg.file_id === 'file-1' && JSON.stringify(cfg.language_hints) === '["en"]' && cfg.language_hints_strict === true,
       JSON.stringify(cfg));
-    check('s54b: the keyterms become Soniox context terms, with a medical domain',
+    check('s54b: the keyterms become Soniox context terms, with the clinical domain first',
       JSON.stringify(cfg.context && cfg.context.terms) === '["metoprolol","hematochezia"]' &&
-      (cfg.context.general || []).some((g) => g.key === 'domain' && g.value === 'Healthcare'), JSON.stringify(cfg.context));
+      (cfg.context.general || [])[0] && cfg.context.general[0].key === 'domain' && cfg.context.general[0].value === 'clinical medicine', JSON.stringify(cfg.context));
+    const gen54 = (cfg.context && cfg.context.general) || [];
+    check("s54b: the context follows Soniox's guide: 2 to 8 short general facts (a few-word key, a label for a value, no sentence)",
+      gen54.length >= 2 && gen54.length <= 8 &&
+      gen54.every((g) => typeof g.key === 'string' && g.key.split(' ').length <= 3 && typeof g.value === 'string' && g.value.length > 0 && g.value.length <= 100 && !/[.!?]$/.test(g.value)) &&
+      gen54.some((g) => g.key === 'speaker' && /clinician/.test(g.value)) && gen54.some((g) => g.key === 'setting' && /health record/.test(g.value)),
+      JSON.stringify(gen54));
+    check('s54b: ...plus medical background text naming the kinds of words a chart note uses',
+      typeof cfg.context.text === 'string' && /Medications with doses, routes and frequencies/.test(cfg.context.text) &&
+      /status post/.test(cfg.context.text) && /assessment and plan/.test(cfg.context.text) && cfg.context.text.length < 2000,
+      JSON.stringify(cfg.context.text));
     check('s54b: no diarization unless the take asked for it', cfg.enable_speaker_diarization === false, cfg.enable_speaker_diarization);
     check('s54b: every Soniox call carries the Soniox key, never the ElevenLabs key or the access code',
       sxCalls().every((c) => c.headers.authorization === 'Bearer sx-key') &&
@@ -6458,6 +6515,24 @@ console.log('--- scenario 54: the main service and its backup (Worker) ---');
     body = await r.json();
     check('s54r: Soniox as the main service answers, labelled, and ElevenLabs is never asked',
       r.status === 200 && body.stt_provider === 'soniox' && !body.stt_fallback && elCalls().length === 0, r.status + ' ' + JSON.stringify(body).slice(0, 120) + ' el=' + elCalls().length);
+    await settle();
+    // A very long keyterm list: the keyterms take only what fits, so the whole
+    // context stays under Soniox's limit (over it, Soniox refuses the job).
+    const longTerms54 = [];
+    for (let i = 0; i < 1000; i++) longTerms54.push('Clinical term ' + i + ' ' + 'abcdefghij'.repeat(3));
+    reset({ mode: 'ok' });
+    r = await worker.default.fetch(mkUpload54({ primary: 'soniox', backup: 'elevenlabs', keyterms: longTerms54 }), env54, ctx);
+    body = await r.json();
+    const cfgLong = (sxCalls().find((c) => c.config) || {}).config || {};
+    const ctxLong = cfgLong.context || {};
+    const termsLong = ctxLong.terms || [];
+    check('s54r: a 1000-term list keeps the whole Soniox context under 9,000 characters (the limit is ~10,000)',
+      r.status === 200 && body.stt_provider === 'soniox' && JSON.stringify(ctxLong).length <= 9000 && JSON.stringify(termsLong).length <= 6000 + 2,
+      r.status + ' ctx=' + JSON.stringify(ctxLong).length + ' terms=' + JSON.stringify(termsLong).length);
+    check('s54r: ...the terms sent are the first ones, in order, and the clinical background is still there',
+      termsLong.length > 50 && termsLong.length < 1000 && termsLong.every((t, i) => t === longTerms54[i]) &&
+      Array.isArray(ctxLong.general) && ctxLong.general.length >= 2 && typeof ctxLong.text === 'string' && ctxLong.text.length > 0,
+      termsLong.length + ' terms');
     await settle();
 
     // (s) OpenAI as the BACKUP of a silent ElevenLabs
@@ -6909,13 +6984,13 @@ console.log('--- scenario 54: the main service and its backup (Worker) ---');
   selP.value = 'soniox';
   selP.dispatchEvent(new (A.win().Event)('change'));
   check('s56: choosing Soniox moves the backup to ElevenLabs', A.doc.getElementById('sttBackup').value === 'elevenlabs', A.doc.getElementById('sttBackup').value);
-  check('s56: ...and says so in the status', /Transcription service: Soniox \(stt-async-v5\), backed up by ElevenLabs\./.test(A.doc.getElementById('status').textContent), A.doc.getElementById('status').textContent);
+  check('s56: ...and says so in the status', /Transcription service: Soniox \(stt-async-v6\), backed up by ElevenLabs\./.test(A.doc.getElementById('status').textContent), A.doc.getElementById('status').textContent);
   check('s56: ...and the hint says Soniox starts at the release (only ElevenLabs streams)', /only ElevenLabs uploads while you dictate/i.test(A.doc.getElementById('sttHint').textContent), A.doc.getElementById('sttHint').textContent);
   reply = () => ({ text: 'Soniox note.', words: [], stt_provider: 'soniox' });
   await take56(A);
   check('s56: the next take asks for Soniox, backed up by ElevenLabs', A.sent[1] && A.sent[1].primary === 'soniox' && A.sent[1].backup === 'elevenlabs', JSON.stringify(A.sent[1]));
   const stA = A.doc.getElementById('status');
-  check('s56: a Soniox take says so, as a clean success', /Transcribed by Soniox \(stt-async-v5\)\./.test(stA.textContent) && stA.className.includes('ok') && stA.textContent.includes('Done!'), stA.className + ' | ' + stA.textContent);
+  check('s56: a Soniox take says so, as a clean success', /Transcribed by Soniox \(stt-async-v6\)\./.test(stA.textContent) && stA.className.includes('ok') && stA.textContent.includes('Done!'), stA.className + ' | ' + stA.textContent);
   const ringA = JSON.parse(A.win().localStorage.getItem('scribe_v2_timing_v9') || '[]');
   check('s56: the timing log names the main service and why it did not stream',
     ringA[0] && ringA[0].primary === 'soniox' && ringA[0].provider === 'soniox' && ringA[0].fallback === false && /main service Soniox/.test(ringA[0].pathNote || ''), JSON.stringify(ringA[0]));
@@ -8359,6 +8434,7 @@ console.log('--- scenario 64: saved takes (R2) ---');
     check('s64a: ...and the settings that produced it', JSON.stringify(j.keyterms) === '["metoprolol","hematochezia"]' && j.diarize === false &&
       j.noise_suppression === true && j.echo_cancel === false && j.mic_gain === 3 && j.surface === 'phone',
       JSON.stringify([j.keyterms, j.diarize, j.noise_suppression, j.echo_cancel, j.mic_gain, j.surface]));
+    check('s64a: ...and the sampling seed ElevenLabs was sent', j.seed === 1, JSON.stringify(j.seed));
     const elKeys = elForms[0] || [];
     check('s64a2: the device fields never reach ElevenLabs',
       elKeys.length > 0 && !['save_take', 'noise_suppression', 'echo_cancel', 'mic_gain', 'surface', 'rec_ms', 'passphrase'].some((k) => elKeys.includes(k)), elKeys.join(','));
@@ -8443,8 +8519,9 @@ console.log('--- scenario 64: saved takes (R2) ---');
     await settle();
     j = recOf(b, shaA) || {};
     check('s64h: a backup take names the backup, its model and why', j.ok === true && j.primary === 'elevenlabs' && j.provider === 'soniox' &&
-      j.fallback === true && /^ElevenLabs had not answered/.test(j.fallback_reason || '') && j.model === 'stt-async-v5' && j.text === 'Soniox text.',
+      j.fallback === true && /^ElevenLabs had not answered/.test(j.fallback_reason || '') && j.model === 'stt-async-v6' && j.text === 'Soniox text.',
       JSON.stringify([j.provider, j.fallback, j.fallback_reason, j.model, j.text]));
+    check('s64h: ...with no seed (Soniox was not sent one)', j.seed === null, JSON.stringify(j.seed));
     check('s64h: ...and the raw answer carries no labels of ours', j.answer && !('stt_provider' in j.answer) && !('stt_fallback' in j.answer) && !('stt_note' in j.answer),
       String(JSON.stringify(j.answer)).slice(0, 200));
 
@@ -8849,6 +8926,7 @@ console.log('--- scenario 66: ElevenLabs Scribe v3 as its own service ---');
       f.get('timestamps_granularity') === 'word' && f.get('no_verbatim') === 'true' && f.get('tag_audio_events') === 'false' && f.get('file_format') === 'other',
       [...f.keys()].join(','));
     check('s66a: numbers_format=digits (v3 only)', f.get('numbers_format') === 'digits' && f.getAll('numbers_format').length === 1, f.get('numbers_format'));
+    check('s66a: the same fixed seed as v2 Medical', f.get('seed') === '1' && f.getAll('seed').length === 1, f.getAll('seed').join(','));
     check('s66a: no secondary languages, no transcript edit, no entity detection',
       !f.has('secondary_language_codes') && !f.has('transcript_edit') && !f.has('entity_detection') && !f.has('additional_formats'), [...f.keys()].join(','));
     check('s66a: the keyterms ride along', f.getAll('keyterms').join('|') === 'melena|spondylodiscitis', f.getAll('keyterms').join('|'));
@@ -9044,6 +9122,759 @@ console.log('--- scenario 66: ElevenLabs Scribe v3 as its own service ---');
   await take66(B);
   check('s66m: ...and rides the next take', B.sent[0] && B.sent[0].primary === 'scribe_v3', JSON.stringify(B.sent));
   B.dom.window.close();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 67. [DATA] Proofreading the saved takes (/review). The owner listens to each
+//     saved take and confirms or fixes its transcript; the corrected text is
+//     the reference a dataset is built on. Behind the access code; the review
+//     is its own object (reviews/<sha>.json) so it never touches the saved
+//     take, and a re-save of the take can never erase it.
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('--- scenario 67: proofreading the saved takes ---');
+{
+  const hex67 = (s) => createHash('sha256').update(s).digest('hex');
+  const mkBucket67 = () => {
+    const objs = new Map();
+    let clock = Date.parse('2026-12-05T10:00:00Z');
+    const b = {
+      objs, pageMax: 2, lists: 0,
+      async put(k, v, o = {}) {
+        let buf;
+        if (typeof v === 'string') buf = Buffer.from(v);
+        else if (v instanceof ArrayBuffer) buf = Buffer.from(new Uint8Array(v));
+        else if (ArrayBuffer.isView(v)) buf = Buffer.from(v.buffer, v.byteOffset, v.byteLength);
+        else buf = Buffer.from(await v.arrayBuffer());
+        objs.set(k, { buf, httpMetadata: o.httpMetadata || {}, customMetadata: o.customMetadata || {}, uploaded: new Date(clock += 60000) });
+        return {};
+      },
+      async get(k) {
+        const o = objs.get(k);
+        if (!o) return null;
+        return {
+          key: k, size: o.buf.length, uploaded: o.uploaded, httpMetadata: o.httpMetadata, customMetadata: o.customMetadata,
+          text: async () => o.buf.toString(),
+          json: async () => JSON.parse(o.buf.toString()),
+          arrayBuffer: async () => o.buf.buffer.slice(o.buf.byteOffset, o.buf.byteOffset + o.buf.length),
+          get body() { return new Blob([o.buf]).stream(); },
+        };
+      },
+      async head(k) {
+        const o = objs.get(k);
+        return o ? { key: k, size: o.buf.length, uploaded: o.uploaded, httpMetadata: o.httpMetadata, customMetadata: o.customMetadata } : null;
+      },
+      // Real R2 pages at 1000; this one pages at pageMax so a handler that
+      // ignores `truncated` misses takes.
+      async list(opts = {}) {
+        b.lists++;
+        const prefix = opts.prefix || '';
+        const keys = [...objs.keys()].filter((k) => k.startsWith(prefix)).sort();
+        const start = opts.cursor ? Number(opts.cursor) : 0;
+        const n = Math.min(opts.limit || 1000, b.pageMax);
+        const page = keys.slice(start, start + n);
+        const withMeta = (opts.include || []).includes('customMetadata');
+        return {
+          objects: page.map((k) => { const o = objs.get(k); return Object.assign({ key: k, size: o.buf.length, uploaded: o.uploaded }, withMeta ? { customMetadata: o.customMetadata } : {}); }),
+          truncated: start + n < keys.length,
+          cursor: start + n < keys.length ? String(start + n) : undefined,
+        };
+      },
+    };
+    return b;
+  };
+  const w67 = (t, s, e, spk) => ({ text: t, start: s, end: e, type: 'word', speaker_id: spk || 'speaker_0', logprob: -0.01 });
+  const sp67 = (s, e) => ({ text: ' ', start: s, end: e, type: 'spacing', speaker_id: 'speaker_0' });
+  const seedTake = async (b, id, o) => {
+    const ext = o.ext || 'webm';
+    const audio = Buffer.from(o.audio || ('AUDIO-' + id));
+    await b.put('takes/' + id + '.' + ext, audio, { httpMetadata: { contentType: o.type || 'audio/webm;codecs=opus' } });
+    const rec = {
+      v: 1, saved_at: o.saved_at, audio_file: id + '.' + ext, audio_sha256: id, audio_bytes: audio.length,
+      audio_type: o.type || 'audio/webm;codecs=opus', rec_ms: o.rec_ms, route: 'batch', ok: true, status: 200,
+      primary: o.provider, provider: o.provider, fallback: false, fallback_reason: null, model: o.model,
+      text: o.text, answer: { language_code: 'eng', text: o.text, words: o.words || [], audio_duration_secs: o.rec_ms / 1000 },
+      error: null, first_error: null, keyterms: ['hematochezia'], seed: 1, diarize: true,
+      noise_suppression: false, echo_cancel: false, mic_gain: 2, surface: 'desktop',
+    };
+    await b.put('takes/' + id + '.json', JSON.stringify(rec), { httpMetadata: { contentType: 'application/json' } });
+    return { audio, rec };
+  };
+  const T1 = hex67('take-1'), T2 = hex67('take-2'), T3 = hex67('take-3');
+  const bucket = mkBucket67();
+  const t1 = await seedTake(bucket, T1, {
+    saved_at: '2026-12-05T10:01:00.000Z', rec_ms: 2300, provider: 'elevenlabs', model: 'scribe_v2_medical',
+    text: 'Chest pain for 2 days.', words: [w67('Chest', 0.1, 0.4), sp67(0.4, 0.45), w67('pain', 0.45, 0.7), sp67(0.7, 0.75), w67('for', 0.75, 0.9), w67('2', 0.9, 1.0), w67('days.', 1.0, 1.4)],
+  });
+  await seedTake(bucket, T2, {
+    saved_at: '2026-12-05T10:03:00.000Z', rec_ms: 3100, provider: 'elevenlabs', model: 'scribe_v2_medical',
+    text: 'No fever or chills. Hello there.',
+    words: [w67('No', 0.1, 0.3), w67('fever', 0.3, 0.6), w67('or', 0.6, 0.7), w67('chills.', 0.7, 1.1), w67('Hello', 1.5, 1.8, 'speaker_1'), w67('there.', 1.8, 2.1, 'speaker_1')],
+  });
+  const t3 = await seedTake(bucket, T3, {
+    saved_at: '2026-12-05T10:05:00.000Z', rec_ms: 1200, provider: 'scribe_v3', model: 'scribe_v3', ext: 'mp4', type: 'audio/mp4',
+    text: 'Ankle swelling.', words: [w67('Ankle', 0.1, 0.5), w67('swelling.', 0.5, 1.0)],
+  });
+  const ctx = { waitUntil() {} };
+  const env67 = { ELEVENLABS_API_KEY: 'srv-key', APP_PASSPHRASE: 'sesame', TAKES: bucket };
+  const call = (path, o = {}, env = env67) => worker.default.fetch(new Request('https://dictation.test' + path, {
+    method: o.method || 'GET',
+    headers: Object.assign({}, o.code === undefined ? { 'x-app-auth': 'sesame' } : (o.code === null ? {} : { 'x-app-auth': o.code }), o.body !== undefined ? { 'content-type': 'application/json' } : {}),
+    body: o.body !== undefined ? (typeof o.body === 'string' ? o.body : JSON.stringify(o.body)) : undefined,
+  }), env, ctx);
+
+  // (a) the page, and who may use it
+  const page = await call('/review', { code: null });
+  const pageHtml = await page.text();
+  check('s67a: /review serves a page, never cached', page.status === 200 && /text\/html/.test(page.headers.get('content-type') || '') && page.headers.get('cache-control') === 'no-store', page.status + ' ' + page.headers.get('content-type'));
+  const pageJs = pageHtml.slice(pageHtml.indexOf('<script>') + 8, pageHtml.indexOf('</' + 'script>'));
+  let parses = true;
+  try { new Function(pageJs); } catch (e) { parses = String(e); }
+  check('s67a: ...whose script parses', pageJs.length > 200 && parses === true, parses);
+  check('s67a: ...and another site cannot frame it', /frame-ancestors 'none'/.test(page.headers.get('content-security-policy') || '') && page.headers.get('x-frame-options') === 'DENY', page.headers.get('content-security-policy') + ' ' + page.headers.get('x-frame-options'));
+  check('s67a: no access code -> 401, nothing listed', (await call('/api/review/takes', { code: null })).status === 401);
+  check('s67a: a wrong access code -> 401', (await call('/api/review/takes', { code: 'nope' })).status === 401);
+  check('s67a: a server with no access code (BYO) -> 403', (await call('/api/review/takes', {}, { ELEVENLABS_API_KEY: 'k', TAKES: bucket })).status === 403);
+  check('s67a: no TAKES bucket -> 503', (await call('/api/review/takes', {}, { ELEVENLABS_API_KEY: 'k', APP_PASSPHRASE: 'sesame' })).status === 503);
+
+  // (b) the list: every take, newest first, audio files not counted
+  let r = await call('/api/review/takes');
+  let body = await r.json();
+  const ids = (body.takes || []).map((t) => t.id);
+  check('s67b: the list holds every take, newest first, across R2 pages', r.status === 200 && JSON.stringify(ids) === JSON.stringify([T3, T2, T1]), JSON.stringify(ids));
+  check('s67b: ...none reviewed yet', (body.takes || []).every((t) => t.review === null), JSON.stringify(body.takes));
+
+  // (c) one take: what the page shows
+  r = await call('/api/review/takes/' + T2);
+  body = await r.json();
+  check('s67c: a take comes with its raw text, service and length', r.status === 200 && body.text === 'No fever or chills. Hello there.' && body.model === 'scribe_v2_medical' && body.provider === 'elevenlabs' && body.rec_ms === 3100, JSON.stringify(body).slice(0, 300));
+  check('s67c: ...its words with their speakers (spacing dropped)', Array.isArray(body.words) && body.words.length === 6 && body.words[4].speaker_id === 'speaker_1' && body.words[4].text === 'Hello', JSON.stringify(body.words));
+  check('s67c: ...and no review yet', body.review === null, JSON.stringify(body.review));
+  check('s67c: an unknown take -> 404', (await call('/api/review/takes/' + hex67('nope'))).status === 404);
+  check('s67c: a malformed id -> 400', (await call('/api/review/takes/..%2Fsecrets')).status === 400);
+
+  // (d) the audio, exactly as saved, typed from the take
+  r = await call('/api/review/takes/' + T1 + '/audio');
+  let bytes = Buffer.from(await r.arrayBuffer());
+  check('s67d: the audio comes back byte for byte, typed webm', r.status === 200 && bytes.equals(t1.audio) && /^audio\/webm/.test(r.headers.get('content-type') || ''), r.status + ' ' + r.headers.get('content-type'));
+  r = await call('/api/review/takes/' + T3 + '/audio');
+  bytes = Buffer.from(await r.arrayBuffer());
+  check('s67d: an iPhone take is served from its .mp4 as audio/mp4', r.status === 200 && bytes.equals(t3.audio) && r.headers.get('content-type') === 'audio/mp4', r.status + ' ' + r.headers.get('content-type'));
+  check('s67d: no access code, no audio', (await call('/api/review/takes/' + T1 + '/audio', { code: null })).status === 401);
+  // The type comes from the file's own name, never the label the client sent
+  // when it saved the take (a label like text/html must not be served as a page)
+  const T4 = hex67('take-4');
+  const t4 = await seedTake(bucket, T4, { saved_at: '2026-12-05T10:07:00.000Z', rec_ms: 900, provider: 'elevenlabs', model: 'scribe_v2_medical', type: 'text/html; webm', text: 'x' });
+  r = await call('/api/review/takes/' + T4 + '/audio');
+  bytes = Buffer.from(await r.arrayBuffer());
+  check('s67d: a take saved with a strange label is still served as audio/webm, not sniffed', r.status === 200 && bytes.equals(t4.audio) && r.headers.get('content-type') === 'audio/webm' && r.headers.get('x-content-type-options') === 'nosniff', r.status + ' ' + r.headers.get('content-type') + ' ' + r.headers.get('x-content-type-options'));
+  bucket.objs.delete('takes/' + T4 + '.json'); bucket.objs.delete('takes/' + T4 + '.webm');
+
+  // (e) saving a review
+  const takeJsonBefore = Buffer.from(bucket.objs.get('takes/' + T1 + '.json').buf);
+  r = await call('/api/review/takes/' + T1, { method: 'PUT', body: { text: '  Chest pain for 2 days.  ', unusable: false, noisy: false } });
+  body = await r.json();
+  const rev1 = bucket.objs.get('reviews/' + T1 + '.json');
+  const rev1j = rev1 ? JSON.parse(rev1.buf.toString()) : {};
+  check('s67e: the text as the service wrote it is saved as CORRECT', r.status === 200 && body.review && body.review.verdict === 'ok' && rev1j.verdict === 'ok' && rev1j.text === 'Chest pain for 2 days.', r.status + ' ' + JSON.stringify(body));
+  check('s67e: ...in its own object, with the raw text and the service beside it', rev1j.raw_text === 'Chest pain for 2 days.' && rev1j.model === 'scribe_v2_medical' && rev1j.id === T1 && typeof rev1j.reviewed_at === 'string' && rev1.customMetadata.verdict === 'ok', JSON.stringify(rev1j) + ' ' + JSON.stringify(rev1 && rev1.customMetadata));
+  check('s67e: ...and the saved take is untouched', bucket.objs.get('takes/' + T1 + '.json').buf.equals(takeJsonBefore));
+  r = await call('/api/review/takes/' + T2, { method: 'PUT', body: { text: 'No fever or chills.', unusable: false, noisy: true } });
+  body = await r.json();
+  check('s67e: a changed text is saved as FIXED, noisy kept', r.status === 200 && body.review.verdict === 'fixed' && body.review.text === 'No fever or chills.' && body.review.noisy === true && body.review.raw_text === 'No fever or chills. Hello there.', JSON.stringify(body));
+  r = await call('/api/review/takes/' + T3, { method: 'PUT', body: { text: 'whatever', unusable: true, noisy: false } });
+  body = await r.json();
+  check('s67e: UNUSABLE keeps no reference text', r.status === 200 && body.review.verdict === 'unusable' && body.review.text === null, JSON.stringify(body));
+  r = await call('/api/review/takes');
+  body = await r.json();
+  const verdicts = Object.fromEntries((body.takes || []).map((t) => [t.id, t.review]));
+  check('s67e: the list shows each verdict', verdicts[T1] === 'ok' && verdicts[T2] === 'fixed' && verdicts[T3] === 'unusable', JSON.stringify(verdicts));
+  r = await call('/api/review/takes/' + T2);
+  body = await r.json();
+  check('s67e: the take comes back with its review', body.review && body.review.verdict === 'fixed' && body.review.text === 'No fever or chills.' && body.review.noisy === true, JSON.stringify(body.review));
+  r = await call('/api/review/takes/' + T2, { method: 'PUT', body: { text: 'No fever or chills. Hello there.', unusable: false, noisy: true } });
+  body = await r.json();
+  check('s67e: re-reviewing replaces the review', body.review && body.review.verdict === 'ok' && JSON.parse(bucket.objs.get('reviews/' + T2 + '.json').buf.toString()).verdict === 'ok', JSON.stringify(body));
+
+  // (e2) what is refused
+  const nObjs = bucket.objs.size;
+  check('s67e2: a review of a take that does not exist -> 404', (await call('/api/review/takes/' + hex67('ghost'), { method: 'PUT', body: { text: 'x' } })).status === 404);
+  check('s67e2: a body that is not JSON -> 400', (await call('/api/review/takes/' + T1, { method: 'PUT', body: '{nope' })).status === 400);
+  check('s67e2: a text that is not a string -> 400', (await call('/api/review/takes/' + T1, { method: 'PUT', body: { text: 42 } })).status === 400);
+  check('s67e2: an EMPTY text is not a reference -> 400 (mark it unusable instead)', (await call('/api/review/takes/' + T1, { method: 'PUT', body: { text: '' } })).status === 400);
+  check('s67e2: ...nor one of only spaces', (await call('/api/review/takes/' + T1, { method: 'PUT', body: { text: '  \n ' } })).status === 400);
+  check('s67e2: an oversized review -> 413', (await call('/api/review/takes/' + T1, { method: 'PUT', body: { text: 'x'.repeat(70000) } })).status === 413);
+  check('s67e2: no access code, no write', (await call('/api/review/takes/' + T1, { method: 'PUT', code: null, body: { text: 'hacked' } })).status === 401);
+  check('s67e2: ...and nothing refused wrote anything', bucket.objs.size === nObjs && JSON.parse(bucket.objs.get('reviews/' + T1 + '.json').buf.toString()).text === 'Chest pain for 2 days.');
+
+  // (f) the page itself, wired to the real handler
+  const bucketF = mkBucket67();
+  await seedTake(bucketF, T1, { saved_at: '2026-12-05T10:01:00.000Z', rec_ms: 2300, provider: 'elevenlabs', model: 'scribe_v2_medical', text: 'Chest pain for 2 days.', words: [w67('Chest', 0.1, 0.4), w67('pain', 0.45, 0.7)] });
+  await seedTake(bucketF, T2, {
+    saved_at: '2026-12-05T10:03:00.000Z', rec_ms: 3100, provider: 'elevenlabs', model: 'scribe_v2_medical', text: 'No fever or chills. Hello there.',
+    words: [w67('No', 0.1, 0.3), w67('fever', 0.3, 0.6), w67('or', 0.6, 0.7), w67('chills.', 0.7, 1.1), w67('Hello', 1.5, 1.8, 'speaker_1'), w67('there.', 1.8, 2.1, 'speaker_1')],
+  });
+  await seedTake(bucketF, T3, { saved_at: '2026-12-05T10:05:00.000Z', rec_ms: 1200, provider: 'scribe_v3', model: 'scribe_v3', ext: 'mp4', type: 'audio/mp4', text: 'Ankle swelling.', words: [w67('Ankle', 0.1, 0.5)] });
+  const envF = { ELEVENLABS_API_KEY: 'srv-key', APP_PASSPHRASE: 'sesame', TAKES: bucketF };
+  const reviewOf = (id) => { const o = bucketF.objs.get('reviews/' + id + '.json'); return o ? JSON.parse(o.buf.toString()) : null; };
+  const mkPage = (stored, envX, hook) => {
+    const calls = [];
+    const dom = new JSDOM(pageHtml, {
+      runScripts: 'dangerously', url: 'https://dictation.test/review',
+      beforeParse(win) {
+        if (stored !== undefined) win.localStorage.setItem('scribe_v2_passphrase_v9', stored);
+        win.URL.createObjectURL = () => 'blob:take-' + calls.length; win.URL.revokeObjectURL = () => {};
+        win.HTMLMediaElement.prototype.play = function () { this._played = (this._played || 0) + 1; return Promise.resolve(); };
+        win.HTMLMediaElement.prototype.pause = function () {};
+        win.HTMLMediaElement.prototype.load = function () {};
+        win.fetch = (url, init = {}) => {
+          calls.push({ url: String(url), method: init.method || 'GET', auth: init.headers && (init.headers['x-app-auth'] || (init.headers.get && init.headers.get('x-app-auth'))) });
+          const go = () => worker.default.fetch(new Request(new URL(String(url), 'https://dictation.test/').href, { method: init.method || 'GET', headers: init.headers, body: init.body }), envX || envF, ctx);
+          return hook ? hook(String(url), init.method || 'GET', go) : go();
+        };
+      },
+    });
+    return { dom, doc: dom.window.document, win: dom.window, calls };
+  };
+  const waitFor = async (fn, ms = 2000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (fn()) return true; await sleep(10); } return fn(); };
+  const P = mkPage('sesame');
+  const tx = () => P.doc.getElementById('text');
+  await waitFor(() => tx() && tx().value === 'Ankle swelling.');
+  check('s67f: the page opens on the NEWEST take to review, with its text', tx() && tx().value === 'Ankle swelling.', tx() && JSON.stringify(tx().value));
+  check('s67f: ...says how many are left', /3 to review/.test(P.doc.getElementById('progress').textContent), P.doc.getElementById('progress').textContent);
+  check('s67f: ...plays its audio', await waitFor(() => /^blob:/.test(P.doc.getElementById('player').src) && P.doc.getElementById('player')._played >= 1), P.doc.getElementById('player').src);
+  check('s67f: ...and sends the saved access code in a header, never the URL', P.calls.length > 0 && P.calls.every((c) => c.auth === 'sesame' && !/sesame/.test(c.url)), JSON.stringify(P.calls));
+  tx().dispatchEvent(new P.win.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  await waitFor(() => reviewOf(T3) && tx().value === 'No fever or chills. Hello there.');
+  check('s67f: Enter on an unchanged text saves it as CORRECT', reviewOf(T3) && reviewOf(T3).verdict === 'ok' && reviewOf(T3).text === 'Ankle swelling.', JSON.stringify(reviewOf(T3)));
+  check('s67f: ...and moves to the next take', tx().value === 'No fever or chills. Hello there.', JSON.stringify(tx().value));
+  check('s67f: a take with two voices names the other one', /Hello there/.test(P.doc.getElementById('voices').textContent) && !P.doc.getElementById('voices').hidden, P.doc.getElementById('voices').textContent);
+  tx().value = 'No fever or chills.';
+  tx().dispatchEvent(new P.win.Event('input', { bubbles: true }));
+  P.doc.getElementById('noisy').click();
+  tx().dispatchEvent(new P.win.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  await waitFor(() => reviewOf(T2) && tx().value === 'Chest pain for 2 days.');
+  check('s67f: an edited text is saved as FIXED, with Noisy', reviewOf(T2) && reviewOf(T2).verdict === 'fixed' && reviewOf(T2).text === 'No fever or chills.' && reviewOf(T2).noisy === true, JSON.stringify(reviewOf(T2)));
+  check('s67f: Noisy does not carry over to the next take', P.doc.getElementById('noisy').checked === false);
+  check('s67f: one take with one voice shows no voices line', P.doc.getElementById('voices').hidden === true, P.doc.getElementById('voices').textContent);
+  P.doc.getElementById('unusableBtn').click();
+  await waitFor(() => reviewOf(T1) && /caught up/i.test(P.doc.getElementById('progress').textContent));
+  check('s67f: Unusable saves no reference', reviewOf(T1) && reviewOf(T1).verdict === 'unusable' && reviewOf(T1).text === null, JSON.stringify(reviewOf(T1)));
+  check('s67f: after the last take it says so', /caught up/i.test(P.doc.getElementById('progress').textContent), P.doc.getElementById('progress').textContent);
+  const filter = P.doc.getElementById('filter');
+  filter.value = 'all';
+  filter.dispatchEvent(new P.win.Event('change', { bubbles: true }));
+  await waitFor(() => tx().value === 'Ankle swelling.' && /correct/i.test(P.doc.getElementById('reviewed').textContent));
+  check('s67f: "All" brings reviewed takes back, newest first, with their verdict', tx().value === 'Ankle swelling.' && /correct/i.test(P.doc.getElementById('reviewed').textContent), tx().value + ' | ' + P.doc.getElementById('reviewed').textContent);
+  P.doc.getElementById('skipBtn').click();
+  await waitFor(() => tx().value === 'No fever or chills.');
+  check('s67f: ...a fixed take shows YOUR text, not the service\'s', tx().value === 'No fever or chills.' && /fixed/i.test(P.doc.getElementById('reviewed').textContent), tx().value + ' | ' + P.doc.getElementById('reviewed').textContent);
+  P.doc.getElementById('prevBtn').click();
+  await waitFor(() => tx().value === 'Ankle swelling.');
+  check('s67f: Back returns to the previous take', tx().value === 'Ankle swelling.', tx().value);
+  P.dom.window.close();
+
+  // (g) no saved code: the page asks, says a wrong one, loads with the right one
+  const Q = mkPage(undefined);
+  await sleep(100);
+  const codeBox = Q.doc.getElementById('codeBox');
+  check('s67g: with no saved access code the page asks for it', codeBox && !codeBox.hidden, codeBox && codeBox.outerHTML.slice(0, 120));
+  check('s67g: ...and asks the server for nothing first', Q.calls.length === 0, JSON.stringify(Q.calls));
+  Q.doc.getElementById('code').value = 'wrong';
+  Q.doc.getElementById('codeBtn').click();
+  await waitFor(() => /access code/i.test(Q.doc.getElementById('codeErr').textContent));
+  check('s67g: a wrong code is said', /access code/i.test(Q.doc.getElementById('codeErr').textContent) && !codeBox.hidden, Q.doc.getElementById('codeErr').textContent);
+  Q.doc.getElementById('code').value = 'sesame';
+  Q.doc.getElementById('codeBtn').click();
+  await waitFor(() => codeBox.hidden && /caught up/i.test(Q.doc.getElementById('progress').textContent));
+  check('s67g: the right code loads the takes (all reviewed here)', codeBox.hidden && /caught up/i.test(Q.doc.getElementById('progress').textContent), Q.doc.getElementById('progress').textContent);
+  check('s67g: ...and the page never writes the app\'s saved code', Q.win.localStorage.getItem('scribe_v2_passphrase_v9') === null);
+  Q.dom.window.close();
+
+  // (h) a second Enter while the next take is still loading saves nothing
+  // and skips nothing (it used to re-save the last take and drop the next one
+  // from the queue unseen)
+  for (const k of [...bucketF.objs.keys()]) if (k.startsWith('reviews/')) bucketF.objs.delete(k);
+  const puts = [];
+  const H = mkPage('sesame');
+  const slowFetch = H.win.fetch;
+  H.win.fetch = (url, init = {}) => {
+    if ((init.method || 'GET') === 'PUT') puts.push(String(url));
+    const detail = /\/api\/review\/takes\/[0-9a-f]{64}$/.test(String(url)) && (init.method || 'GET') === 'GET';
+    return detail ? sleep(150).then(() => slowFetch(url, init)) : slowFetch(url, init);
+  };
+  const hx = () => H.doc.getElementById('text');
+  await waitFor(() => hx() && hx().value === 'Ankle swelling.');
+  await sleep(20);
+  hx().dispatchEvent(new H.win.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  await waitFor(() => reviewOf(T3));
+  hx().dispatchEvent(new H.win.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  await waitFor(() => hx().value === 'No fever or chills. Hello there.', 3000);
+  await sleep(300);
+  check('s67h: Enter pressed again while the next take loads saves nothing more', puts.length === 1 && reviewOf(T2) === null, JSON.stringify(puts.map((u) => u.slice(-8))) + ' ' + JSON.stringify(reviewOf(T2)));
+  check('s67h: ...and the next take is on screen, not skipped', hx().value === 'No fever or chills. Hello there.' && /2 to review/.test(H.doc.getElementById('progress').textContent), JSON.stringify(hx().value) + ' | ' + H.doc.getElementById('progress').textContent);
+  H.dom.window.close();
+
+  // (i) the page never pairs a text with the wrong audio, never saves an
+  // empty label, and a filter change mid-save drops nothing
+  const TF = hex67('take-failed'), TA = hex67('take-no-audio'), TB = hex67('take-b');
+  const bucketI = mkBucket67();
+  await seedTake(bucketI, TB, { saved_at: '2026-12-05T09:00:00.000Z', rec_ms: 1500, provider: 'elevenlabs', model: 'scribe_v2_medical', text: 'Wound is clean.' });
+  await seedTake(bucketI, TA, { saved_at: '2026-12-05T09:10:00.000Z', rec_ms: 1800, provider: 'elevenlabs', model: 'scribe_v2_medical', text: 'No drainage.' });
+  await seedTake(bucketI, TF, { saved_at: '2026-12-05T09:20:00.000Z', rec_ms: 2500, provider: 'elevenlabs', model: 'scribe_v2_medical', text: null });
+  { const f = JSON.parse(bucketI.objs.get('takes/' + TF + '.json').buf.toString()); f.ok = false; f.status = 504; f.error = 'timed out'; await bucketI.put('takes/' + TF + '.json', JSON.stringify(f)); }
+  const reviewI = (id) => { const o = bucketI.objs.get('reviews/' + id + '.json'); return o ? JSON.parse(o.buf.toString()) : null; };
+  const envI = Object.assign({}, envF, { TAKES: bucketI });
+  const putsI = [];
+  let audioGate = null; // when set, TA's audio waits for it, then 404s
+  let putGate = null;   // when set, a PUT waits for it
+  const I = mkPage('sesame', envI, async (u, m, go) => {
+    if (m === 'PUT') { putsI.push(u.slice(-64)); if (putGate) await putGate; }
+    if (u.endsWith('/' + TA + '/audio')) { if (audioGate) await audioGate; return new Response(JSON.stringify({ error: 'missing' }), { status: 404 }); }
+    return go();
+  });
+  const ix = () => I.doc.getElementById('text');
+  const iSave = () => I.doc.getElementById('saveBtn');
+  const iPlayer = () => I.doc.getElementById('player');
+  const enterI = () => ix().dispatchEvent(new I.win.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  await waitFor(() => /^blob:/.test(iPlayer().src) && I.doc.getElementById('meta').textContent.length > 0);
+  check('s67i: a take that failed to transcribe opens with an empty box and NO "Correct" button', ix().value === '' && iSave().disabled === true && !/correct/i.test(iSave().textContent), JSON.stringify(ix().value) + ' | ' + iSave().disabled + ' ' + iSave().textContent);
+  enterI();
+  await sleep(150);
+  check('s67i: ...Enter on the empty box saves nothing', putsI.length === 0 && reviewI(TF) === null, JSON.stringify(putsI));
+  const blobF = iPlayer().src;
+  let openAudio;
+  audioGate = new Promise((res) => { openAudio = res; });
+  ix().value = 'Left knee pain.';
+  ix().dispatchEvent(new I.win.Event('input', { bubbles: true }));
+  check('s67i: ...typing what was said makes it savable', iSave().disabled === false, iSave().textContent);
+  enterI();
+  await waitFor(() => reviewI(TF) && ix().value === 'No drainage.');
+  check('s67i: ...and it is saved as FIXED with your words', reviewI(TF) && reviewI(TF).verdict === 'fixed' && reviewI(TF).text === 'Left knee pain.', JSON.stringify(reviewI(TF)));
+  await sleep(60);
+  check('s67i: while the next take\'s audio loads, the player does not hold the LAST take\'s recording', iPlayer().src !== blobF && !/^blob:/.test(iPlayer().src || ''), JSON.stringify(iPlayer().src) + ' vs ' + blobF);
+  check('s67i: ...and its text cannot be confirmed yet', iSave().disabled === true, iSave().disabled);
+  enterI();
+  await sleep(100);
+  check('s67i: ...an Enter then saves nothing', putsI.length === 1 && reviewI(TA) === null, JSON.stringify(putsI));
+  openAudio();
+  await waitFor(() => /audio/i.test(I.doc.getElementById('status').textContent));
+  check('s67i: audio that cannot be loaded is said', /audio/i.test(I.doc.getElementById('status').textContent) && I.doc.getElementById('status').className === 'err', I.doc.getElementById('status').textContent);
+  check('s67i: ...the text still cannot be confirmed without its audio', iSave().disabled === true && !/^blob:/.test(iPlayer().src || ''), iSave().disabled + ' ' + iPlayer().src);
+  enterI();
+  await sleep(100);
+  check('s67i: ...Enter saves nothing', putsI.length === 1 && reviewI(TA) === null, JSON.stringify(putsI));
+  check('s67i: ...but it can be marked unusable', I.doc.getElementById('unusableBtn').disabled === false);
+  I.doc.getElementById('unusableBtn').click();
+  await waitFor(() => reviewI(TA) && ix().value === 'Wound is clean.' && /^blob:/.test(iPlayer().src));
+  check('s67i: ...which saves no reference and moves on', reviewI(TA) && reviewI(TA).verdict === 'unusable' && ix().value === 'Wound is clean.', JSON.stringify(reviewI(TA)));
+  await waitFor(() => iSave().disabled === false);
+  let openPut;
+  putGate = new Promise((res) => { openPut = res; });
+  enterI();
+  await waitFor(() => putsI.length === 3);
+  const filterI = I.doc.getElementById('filter');
+  filterI.value = 'all';
+  filterI.dispatchEvent(new I.win.Event('change', { bubbles: true }));
+  await sleep(50);
+  openPut();
+  putGate = null;
+  await waitFor(() => reviewI(TB) && /caught up/i.test(I.doc.getElementById('progress').textContent));
+  await sleep(100);
+  check('s67i: a filter change while a save is in flight is not taken (nothing skipped, nothing dropped)', reviewI(TB) && reviewI(TB).verdict === 'ok' && filterI.value === 'todo' && /caught up/i.test(I.doc.getElementById('progress').textContent) && putsI.length === 3,
+    filterI.value + ' | ' + I.doc.getElementById('progress').textContent + ' | ' + JSON.stringify(putsI.map((x) => x.slice(0, 6))));
+  I.dom.window.close();
+
+  // (j) guessing the access code: past the fail budget an address is refused
+  // outright for the rest of the window, the right code included (a 429 for a
+  // wrong guess and a 200 for the right one would let guessing go on forever)
+  const callIp = (ip, code, env = env67) => worker.default.fetch(new Request('https://dictation.test/api/review/takes', { headers: Object.assign({ 'cf-connecting-ip': ip }, code ? { 'x-app-auth': code } : {}) }), env, ctx);
+  check('s67j: the right code from a fresh address works', (await callIp('10.67.0.1', 'sesame')).status === 200);
+  const st = [];
+  for (let k = 0; k < 22; k++) st.push((await callIp('10.67.0.2', 'guess' + k)).status);
+  check('s67j: wrong guesses: 401, then 429 past the budget', st[0] === 401 && st[st.length - 1] === 429, st.join(','));
+  check('s67j: ...and then even the RIGHT code is refused from that address', (await callIp('10.67.0.2', 'sesame')).status === 429);
+  check('s67j: ...the reports route shares the gate', (await worker.default.fetch(new Request('https://dictation.test/api/report', { headers: { 'cf-connecting-ip': '10.67.0.2', 'x-app-auth': 'sesame' } }), env67, ctx)).status === 429);
+  check('s67j: ...another address is not affected', (await callIp('10.67.0.3', 'sesame')).status === 200);
+  const tripped = { limit: async () => ({ success: false }) };
+  check('s67j: the global volume limiter is consulted before the code is checked', (await callIp('10.67.0.4', 'sesame', Object.assign({}, env67, { SESSION_RL: tripped }))).status === 429);
+  check('s67j: the global fail limiter tripping locks the address out here too', (await callIp('10.67.0.5', 'nope', Object.assign({}, env67, { SESSION_FAIL_RL: tripped }))).status === 429 && (await callIp('10.67.0.5', 'sesame')).status === 429);
+  const broken = { limit: async () => { throw new Error('limiter down'); } };
+  check('s67j: a broken limiter fails open', (await callIp('10.67.0.6', 'sesame', Object.assign({}, env67, { SESSION_RL: broken, SESSION_FAIL_RL: broken }))).status === 200);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 68. [DATA] tools/export-dataset.mjs turns the bucket (a local copy: takes/ +
+//     reviews/) into a training folder: only proofread, usable takes go into
+//     data/ with YOUR text as the label; every take is listed with its status;
+//     the summary scores each service's raw text against your text.
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('--- scenario 68: exporting the dataset ---');
+{
+  const { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync } = await import('fs');
+  const { tmpdir } = await import('os');
+  const { spawnSync } = await import('child_process');
+  const script = join(here, '..', 'tools', 'export-dataset.mjs');
+  const root = mkdtempSync(join(tmpdir(), 'eleven-export-'));
+  const src = join(root, 'bucket');
+  mkdirSync(join(src, 'takes'), { recursive: true });
+  mkdirSync(join(src, 'reviews'), { recursive: true });
+  const id = (s) => createHash('sha256').update(s).digest('hex');
+  const A = id('a'), B = id('b'), C = id('c'), D = id('d');
+  const take = (h, o) => {
+    writeFileSync(join(src, 'takes', h + '.webm'), 'AUDIO-' + h);
+    writeFileSync(join(src, 'takes', h + '.json'), JSON.stringify({
+      v: 1, saved_at: o.at, audio_file: h + '.webm', audio_sha256: h, audio_type: 'audio/webm;codecs=opus', rec_ms: o.rec_ms, ok: true,
+      provider: o.provider, model: o.model, text: o.text, surface: 'desktop',
+      answer: { text: o.text, words: (o.speakers || ['speaker_0']).map((s, i) => ({ text: 'w' + i, start: i, end: i + 0.5, type: 'word', speaker_id: s })) },
+    }));
+  };
+  const review = (h, o) => writeFileSync(join(src, 'reviews', h + '.json'), JSON.stringify(Object.assign({ v: 1, id: h, reviewed_at: '2026-12-07T12:00:00.000Z' }, o)));
+  take(A, { at: '2026-12-05T10:00:00.000Z', rec_ms: 2000, provider: 'elevenlabs', model: 'scribe_v2_medical', text: 'Chest pain for two days.' });
+  take(B, { at: '2026-12-05T11:00:00.000Z', rec_ms: 3000, provider: 'elevenlabs', model: 'scribe_v2_medical', text: 'Patient has hematuria.', speakers: ['speaker_0', 'speaker_1'] });
+  take(C, { at: '2026-12-05T12:00:00.000Z', rec_ms: 1500, provider: 'scribe_v3', model: 'scribe_v3', text: 'Hmm.' });
+  take(D, { at: '2026-12-05T13:00:00.000Z', rec_ms: 4000, provider: 'scribe_v3', model: 'scribe_v3', text: 'Not reviewed yet.' });
+  review(A, { verdict: 'ok', text: 'Chest pain for two days.', raw_text: 'Chest pain for two days.', noisy: false });
+  review(B, { verdict: 'fixed', text: 'Patient has hematochezia.', raw_text: 'Patient has hematuria.', noisy: true });
+  review(C, { verdict: 'unusable', text: null, raw_text: 'Hmm.', noisy: false });
+  const out = join(root, 'out');
+  const run = spawnSync(process.execPath, [script, '--from', src, '--out', out, '--no-convert'], { encoding: 'utf8' });
+  check('s68a: the export runs from a local copy of the bucket', run.status === 0, (run.stderr || run.error || '').toString().slice(0, 400));
+  const lines = (f) => existsSync(f) ? readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+  const meta = lines(join(out, 'data', 'metadata.jsonl'));
+  check('s68a: data/ holds only the proofread, usable takes (oldest first)', meta.length === 2 && meta[0].id === A && meta[1].id === B, JSON.stringify(meta.map((m) => m.id)));
+  check('s68a: ...labelled with YOUR text, the raw guess beside it',
+    meta[1] && meta[1].text === 'Patient has hematochezia.' && meta[1].raw_text === 'Patient has hematuria.' && meta[1].verdict === 'fixed' && meta[1].noisy === true &&
+    meta[1].model === 'scribe_v2_medical' && meta[1].duration_s === 3 && meta[1].speakers === 2, JSON.stringify(meta[1]));
+  check('s68a: ...each pointing at its audio inside data/', meta.every((m) => existsSync(join(out, 'data', m.file_name)) && m.file_name === 'audio/' + m.id + '.webm' && readFileSync(join(out, 'data', m.file_name), 'utf8') === 'AUDIO-' + m.id), JSON.stringify(meta.map((m) => m.file_name)));
+  const all = lines(join(out, 'all_takes.jsonl'));
+  const status = Object.fromEntries(all.map((t) => [t.id, t.status]));
+  check('s68b: every take is listed with its status', all.length === 4 && status[A] === 'ok' && status[B] === 'fixed' && status[C] === 'unusable' && status[D] === 'to_review', JSON.stringify(status));
+  check('s68b: ...and every recording is copied as recorded', readdirSync(join(out, 'original')).sort().join(',') === [A, B, C, D].map((h) => h + '.webm').sort().join(','), readdirSync(join(out, 'original')).join(','));
+  const summary = existsSync(join(out, 'summary.txt')) ? readFileSync(join(out, 'summary.txt'), 'utf8') : '';
+  // v2 Medical: "chest pain for two days" (5 words, 0 errors) + "patient has hematochezia" (3 words, 1 substitution) = 1/8
+  check('s68c: the summary scores Scribe v2 Medical against your text (1 error in 8 words)', /Scribe v2 Medical[^\n]*2 takes[^\n]*12\.5%/.test(summary), summary);
+  check('s68c: ...and counts what is left to proofread', /1 to review/.test(summary) && /1 unusable/.test(summary), summary);
+  const again = spawnSync(process.execPath, [script, '--from', src, '--out', out, '--no-convert'], { encoding: 'utf8' });
+  check('s68d: a second export over the same folder gives the same dataset', again.status === 0 && lines(join(out, 'data', 'metadata.jsonl')).length === 2 && lines(join(out, 'all_takes.jsonl')).length === 4, (again.stderr || '').slice(0, 300));
+  // A review changed to unusable takes the take out of data/; an empty
+  // "correct" label is never a reference; a take deleted from the bucket
+  // leaves original/; a take naming an audio file outside takes/ is skipped
+  review(A, { verdict: 'unusable', text: null, raw_text: 'Chest pain for two days.', noisy: false });
+  review(D, { verdict: 'ok', text: '', raw_text: 'Not reviewed yet.', noisy: false });
+  for (const f of [C + '.json', C + '.webm']) rmSync(join(src, 'takes', f));
+  rmSync(join(src, 'reviews', C + '.json'));
+  const F = id('f');
+  writeFileSync(join(src, 'secret.webm'), 'NOT-A-TAKE');
+  writeFileSync(join(src, 'takes', F + '.json'), JSON.stringify({ v: 1, saved_at: '2026-12-05T14:00:00.000Z', audio_file: '../secret.webm', rec_ms: 1000, ok: true, provider: 'elevenlabs', model: 'scribe_v2_medical', text: 'x', answer: { text: 'x', words: [] } }));
+  review(F, { verdict: 'ok', text: 'x', raw_text: 'x', noisy: false });
+  const third = spawnSync(process.execPath, [script, '--from', src, '--out', out, '--no-convert'], { encoding: 'utf8' });
+  const meta3 = lines(join(out, 'data', 'metadata.jsonl'));
+  const all3 = lines(join(out, 'all_takes.jsonl'));
+  const status3 = Object.fromEntries(all3.map((t) => [t.id, t.status]));
+  check('s68d: a take later marked unusable leaves data/ (its audio too)', third.status === 0 && meta3.length === 1 && meta3[0].id === B && readdirSync(join(out, 'data', 'audio')).join(',') === B + '.webm', JSON.stringify(meta3.map((m) => m.id)) + ' ' + readdirSync(join(out, 'data', 'audio')).join(','));
+  check('s68d: an EMPTY "correct" label is no reference: the take still needs review', status3[D] === 'to_review' && !meta3.some((m) => m.id === D), JSON.stringify(status3));
+  check('s68d: a take deleted from the bucket leaves original/ and the lists', !(C in status3) && !existsSync(join(out, 'original', C + '.webm')), readdirSync(join(out, 'original')).join(','));
+  check('s68d: a take naming audio outside takes/ is skipped, nothing copied out of place', !(F in status3) && !existsSync(join(out, 'secret.webm')) && !existsSync(join(out, 'data', 'secret.webm')) && /1 skipped/.test(readFileSync(join(out, 'summary.txt'), 'utf8')), JSON.stringify(status3) + ' ' + readdirSync(out).join(','));
+
+  // The download (Cloudflare's R2 REST API), against a local stand-in: it
+  // follows the listing's pages, sends the token, fetches only what is new or
+  // CHANGED (by etag: a re-saved take can keep its size), and mirrors
+  // deletions, so a take or review removed from the bucket leaves the copy.
+  {
+    const { createServer } = await import('http');
+    const { spawn } = await import('child_process');
+    const store = new Map();
+    const putObj = (k, v) => store.set(k, { buf: Buffer.from(v), etag: createHash('md5').update(v).digest('hex'), at: new Date().toISOString() });
+    const takeJson = (h, text, at) => JSON.stringify({ v: 1, saved_at: at, audio_file: h + '.webm', audio_sha256: h, rec_ms: 1000, ok: true, provider: 'elevenlabs', model: 'scribe_v2_medical', text, answer: { text, words: [] } });
+    const reviewJson = (h, verdict, text) => JSON.stringify({ v: 1, id: h, verdict, text, raw_text: '', noisy: false });
+    const R1 = id('r1'), R2 = id('r2'), R3 = id('r3');
+    putObj('takes/' + R1 + '.json', takeJson(R1, 'Fever x2.', '2026-12-05T10:00:00.000Z')); putObj('takes/' + R1 + '.webm', 'AUDIO-R1');
+    putObj('takes/' + R2 + '.json', takeJson(R2, 'Cough.', '2026-12-05T11:00:00.000Z')); putObj('takes/' + R2 + '.webm', 'AUDIO-R2');
+    putObj('takes/' + R3 + '.json', takeJson(R3, 'Rash.', '2026-12-05T12:00:00.000Z')); putObj('takes/' + R3 + '.webm', 'AUDIO-R3');
+    putObj('reviews/' + R2 + '.json', reviewJson(R2, 'ok', 'Cough.'));
+    putObj('reviews/' + R3 + '.json', reviewJson(R3, 'ok', 'Rash.'));
+    putObj('other/notes.txt', 'not ours');
+    const log = [];
+    let listFails = false;
+    const prefix = '/accounts/acct/r2/buckets/eleven-takes/objects';
+    const srv = createServer((req, res) => {
+      const u = new URL(req.url, 'http://x');
+      log.push({ path: u.pathname, auth: req.headers.authorization });
+      const send = (code, body, type = 'application/json') => { res.writeHead(code, { 'content-type': type }); res.end(body); };
+      if (req.headers.authorization !== 'Bearer tok') return send(403, JSON.stringify({ success: false, errors: [{ message: 'no' }] }));
+      if (u.pathname === prefix) {
+        if (listFails) return send(500, JSON.stringify({ success: false, errors: [{ message: 'boom' }] }));
+        const keys = [...store.keys()].sort();
+        const start = Number(u.searchParams.get('cursor') || 0), n = 3;
+        const page = keys.slice(start, start + n).map((k) => ({ key: k, size: store.get(k).buf.length, etag: store.get(k).etag, last_modified: store.get(k).at }));
+        const more = start + n < keys.length;
+        return send(200, JSON.stringify({ success: true, result: page, result_info: { is_truncated: more, cursor: more ? String(start + n) : '', per_page: n } }));
+      }
+      if (u.pathname.startsWith(prefix + '/')) {
+        const k = decodeURIComponent(u.pathname.slice(prefix.length + 1));
+        const o = store.get(k);
+        return o ? send(200, o.buf, 'application/octet-stream') : send(404, '{}');
+      }
+      send(404, '{}');
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const base = 'http://127.0.0.1:' + srv.address().port;
+    const cache = join(root, 'cache'), outR = join(root, 'out-rest');
+    const runRest = () => new Promise((resolve) => {
+      const p = spawn(process.execPath, [script, '--cache', cache, '--out', outR, '--no-convert'], { env: Object.assign({}, process.env, { CLOUDFLARE_ACCOUNT_ID: 'acct', CLOUDFLARE_API_TOKEN: 'tok', CLOUDFLARE_API_BASE: base }) });
+      let err = '';
+      p.stderr.on('data', (d) => { err += d; });
+      p.on('close', (code) => resolve({ code, err }));
+    });
+    const gets = () => log.filter((l) => l.path.startsWith(prefix + '/')).length;
+    const lists = () => log.filter((l) => l.path === prefix).length;
+    const cached = (k) => existsSync(join(cache, k)) ? readFileSync(join(cache, k), 'utf8') : null;
+    let res = await runRest();
+    check('s68f: the download follows every page of the listing, with the token', res.code === 0 && lists() === 3 && log.every((l) => l.auth === 'Bearer tok'), res.code + ' ' + res.err.slice(0, 300) + ' lists=' + lists());
+    check('s68f: ...fetches each take and review byte for byte, nothing that is not ours', gets() === 8 && cached('takes/' + R1 + '.webm') === 'AUDIO-R1' && cached('reviews/' + R3 + '.json') === reviewJson(R3, 'ok', 'Rash.') && !existsSync(join(cache, 'other')), 'gets=' + gets());
+    check('s68f: ...and builds the dataset from it', lines(join(outR, 'data', 'metadata.jsonl')).map((m) => m.id).join(',') === [R2, R3].join(','));
+    let before = gets();
+    res = await runRest();
+    check('s68f: a second run downloads nothing that has not changed', res.code === 0 && gets() === before, 'gets ' + before + ' -> ' + gets());
+    putObj('takes/' + R1 + '.json', takeJson(R1, 'Fever x3.', '2026-12-05T10:00:00.000Z'));
+    putObj('reviews/' + R1 + '.json', reviewJson(R1, 'fixed', 'Fever times three.'));
+    for (const k of ['takes/' + R3 + '.json', 'takes/' + R3 + '.webm', 'reviews/' + R3 + '.json']) store.delete(k);
+    before = gets();
+    res = await runRest();
+    check('s68f: a take re-saved at the SAME size is fetched again (by etag)', res.code === 0 && cached('takes/' + R1 + '.json') === takeJson(R1, 'Fever x3.', '2026-12-05T10:00:00.000Z') && gets() - before === 2, 'gets +' + (gets() - before) + ' ' + cached('takes/' + R1 + '.json'));
+    const allR = lines(join(outR, 'all_takes.jsonl'));
+    check('s68f: ...and its new text is what the dataset uses', (allR.find((t) => t.id === R1) || {}).raw_text === 'Fever x3.', JSON.stringify(allR.find((t) => t.id === R1)));
+    check('s68f: a take deleted from the bucket is deleted from the copy and the dataset', !existsSync(join(cache, 'takes', R3 + '.json')) && !existsSync(join(cache, 'takes', R3 + '.webm')) && !existsSync(join(cache, 'reviews', R3 + '.json')) &&
+      !allR.some((t) => t.id === R3) && !existsSync(join(outR, 'original', R3 + '.webm')), readdirSync(join(cache, 'takes')).length + ' ' + allR.map((t) => t.id.slice(0, 4)).join(','));
+    listFails = true;
+    res = await runRest();
+    check('s68f: a listing that fails is loud and deletes nothing', res.code !== 0 && /listing/.test(res.err) && existsSync(join(cache, 'takes', R1 + '.json')) && existsSync(join(cache, 'takes', R2 + '.webm')), res.code + ' ' + res.err.slice(0, 200));
+    srv.close();
+  }
+  const bad = spawnSync(process.execPath, [script, '--from', join(root, 'nowhere'), '--out', join(root, 'out2'), '--no-convert'], { encoding: 'utf8' });
+  check('s68d: a folder with no takes/ fails loud', bad.status !== 0 && /takes/.test(bad.stderr), bad.status + ' ' + bad.stderr);
+
+  // With ffmpeg, the labelled audio is converted to 16 kHz mono WAV
+  const ff = spawnSync('ffmpeg', ['-version'], { encoding: 'utf8' });
+  if (ff.status === 0) {
+    const src2 = join(root, 'bucket2');
+    mkdirSync(join(src2, 'takes'), { recursive: true });
+    mkdirSync(join(src2, 'reviews'), { recursive: true });
+    const E = id('e');
+    const gen = spawnSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1:sample_rate=48000', '-ac', '2', '-c:a', 'libopus', join(src2, 'takes', E + '.webm')], { encoding: 'utf8' });
+    writeFileSync(join(src2, 'takes', E + '.json'), JSON.stringify({ v: 1, saved_at: '2026-12-05T10:00:00.000Z', audio_file: E + '.webm', audio_sha256: E, rec_ms: 1000, ok: true, provider: 'elevenlabs', model: 'scribe_v2_medical', text: 'Tone.', answer: { text: 'Tone.', words: [] } }));
+    writeFileSync(join(src2, 'reviews', E + '.json'), JSON.stringify({ v: 1, id: E, verdict: 'ok', text: 'Tone.', raw_text: 'Tone.', noisy: false }));
+    const out2 = join(root, 'out-wav');
+    const conv = spawnSync(process.execPath, [script, '--from', src2, '--out', out2], { encoding: 'utf8' });
+    const m2 = lines(join(out2, 'data', 'metadata.jsonl'));
+    const wav = m2[0] && existsSync(join(out2, 'data', m2[0].file_name)) ? readFileSync(join(out2, 'data', m2[0].file_name)) : null;
+    check('s68e: with ffmpeg the labelled audio is 16 kHz mono WAV',
+      gen.status === 0 && conv.status === 0 && m2[0] && m2[0].file_name === 'audio/' + E + '.wav' && wav && wav.toString('ascii', 0, 4) === 'RIFF' && wav.readUInt16LE(22) === 1 && wav.readUInt32LE(24) === 16000,
+      (gen.stderr || '') + ' | ' + (conv.stderr || '').slice(0, 300) + ' | ' + JSON.stringify(m2[0]));
+  } else {
+    console.log('SKIP - s68e: ffmpeg is not installed here');
+  }
+}
+
+// ===== Scenario 69: a note's buttons work while a note has the focus (2026-12-14) =====
+// The owner: "Copy button doesn't work." A browser fires "click" only when the
+// press and the release land on the SAME element. Pressing a note's button
+// takes the focus off a note (one being edited, or the one the window put the
+// focus back on when it came back from Cerner), and that blur rebuilt the
+// whole list at once (after an edit) or a tick later — so the button pressed
+// was gone by the release and nothing happened, silently. Reproduced in a real
+// Chromium: Copy after clicking into a note copied nothing. jsdom does not
+// drop such a click, so this pins what a real browser needs: the button
+// pressed is still the one on screen when it is let go, and its click does
+// what it says. Mouse order: press, blur, release, click. Touch order: press,
+// release, then blur and click.
+console.log('--- scenario 69: a note button pressed while a note has the focus ---');
+{
+  const notes69 = [
+    { text: 'Second note about chest pain. ', createdAt: '2026-12-14T10:01:00.000Z', engine: 'batch' },
+    { text: 'First note about abdominal pain. ', createdAt: '2026-12-14T10:00:00.000Z', engine: 'batch' },
+  ];
+  const mk69 = (settings) => new JSDOM(html, {
+    runScripts: 'dangerously', url: 'https://dictation.test/',
+    beforeParse(win) {
+      win.isSecureContext = true;
+      Object.defineProperty(win.document, 'visibilityState', { value: 'visible', configurable: true });
+      win.URL.createObjectURL = () => 'blob:mock'; win.URL.revokeObjectURL = () => {};
+      win.AudioContext = MockAudioCtx; win.WebSocket = MockWS;
+      win.navigator.vibrate = () => true;
+      Object.defineProperty(win.navigator, 'clipboard', { value: { writeText: (t) => { win._clip = t; return Promise.resolve(); } }, configurable: true });
+      win.navigator.mediaDevices = { getUserMedia: () => Promise.resolve(mockStream), addEventListener() {} };
+      win.fetch = () => Promise.resolve({ ok: true, status: 204, headers: { get: () => null }, text: () => Promise.resolve('') });
+      win.localStorage.setItem('scribe_v2_settings_v9', JSON.stringify(Object.assign({ saveApiKey: true }, settings)));
+      win.localStorage.setItem('elevenlabs_api_key_browser_v9', 'k-69');
+      win.localStorage.setItem('scribe_v2_transcripts_v9', JSON.stringify(notes69));
+      win.addEventListener('error', (e) => { console.log('PAGE ERROR (69):', e.message); failures++; });
+    },
+  });
+  const ev69 = (W, el, type) => el.dispatchEvent(new W.Event(type, { bubbles: true }));
+  const stored69 = (W) => JSON.parse(W.localStorage.getItem('scribe_v2_transcripts_v9') || '[]');
+
+  // Desktop list, mouse order.
+  {
+    const dom = mk69({});
+    const W = dom.window, D = W.document;
+    await sleep(250);
+    const card = (i) => D.querySelectorAll('#deskNotes .bnote')[i];
+    check('s69: the desktop list shows the two notes', D.querySelectorAll('#deskNotes .bnote').length === 2);
+
+    // 69a: the note was clicked into (or the window put the focus back on it), unchanged.
+    let txt = card(0).querySelector('.bnote-text');
+    let copy = card(0).querySelector('.bnote-copy');
+    W._clip = 'BEFORE';
+    ev69(W, txt, 'focus');
+    ev69(W, copy, 'pointerdown');
+    txt.dispatchEvent(new W.Event('blur'));
+    await sleep(40); // a real click holds the button down for tens of ms
+    check('s69a: the Copy pressed after focusing a note is still on screen when it is let go', copy.isConnected);
+    ev69(W, copy, 'pointerup');
+    copy.click();
+    await sleep(20);
+    check('s69a: ...and its click copies the note', W._clip === 'Second note about chest pain. ', JSON.stringify(W._clip));
+
+    // 69b: the note was EDITED, then Copy: the blur saves the edit (that one re-rendered at once).
+    // Its status line ("Saved your edit") sits ABOVE the notes: in a real browser
+    // a change in its height (a three-line status becoming one line) moved the
+    // pressed button 40 px from under the pointer, losing the click the same way.
+    const status69 = () => D.getElementById('status').textContent.trim();
+    txt = card(0).querySelector('.bnote-text');
+    copy = card(0).querySelector('.bnote-copy');
+    W._clip = 'BEFORE';
+    ev69(W, txt, 'focus');
+    const statusBefore69 = status69();
+    ev69(W, copy, 'pointerdown');
+    txt.textContent = 'Second note about chest pain, resolved.';
+    txt.dispatchEvent(new W.Event('blur'));
+    check('s69b: the Copy pressed after an edit is still on screen when it is let go', copy.isConnected);
+    check('s69b: ...and the status line above the notes does not change under the press', status69() === statusBefore69, status69());
+    await sleep(40);
+    check('s69b: ...still, a moment later', copy.isConnected && status69() === statusBefore69, status69());
+    ev69(W, copy, 'pointerup');
+    copy.click();
+    await sleep(20);
+    check('s69b: ...its click copies the EDITED note', W._clip === 'Second note about chest pain, resolved.', JSON.stringify(W._clip));
+    check('s69b: ...and the status says it was copied (the click spoke last)', status69() === 'Copied to clipboard.', status69());
+    check('s69b: ...the edit is saved', stored69(W)[0].text === 'Second note about chest pain, resolved.' && !!stored69(W)[0].editedAt, JSON.stringify(stored69(W)[0]));
+    check('s69b: ...and once the click is over the list catches up ("edited")', card(0) !== copy.closest('.bnote') && card(0).querySelector('.bnote-time').textContent.includes('edited'), card(0).querySelector('.bnote-time').textContent);
+
+    // 69c: "Add to this" on the OTHER note after an edit: the arm takes.
+    txt = card(0).querySelector('.bnote-text');
+    let add = card(1).querySelector('.bnote-add');
+    ev69(W, txt, 'focus');
+    ev69(W, add, 'pointerdown');
+    txt.textContent = 'Second note about chest pain, resolved. Discharged.';
+    txt.dispatchEvent(new W.Event('blur'));
+    await sleep(40);
+    check('s69c: an "Add to this" pressed after an edit is still on screen when let go', add.isConnected);
+    ev69(W, add, 'pointerup');
+    add.click();
+    await sleep(20);
+    check('s69c: ...and its click arms that note', card(1).classList.contains('target') && /Adding next take/.test(card(1).querySelector('.bnote-add').textContent), card(1).className);
+    card(1).querySelector('.bnote-add').click(); // disarm
+    await sleep(20);
+
+    // 69d: a press that ends with no click (dragged off) still lets the list catch up.
+    txt = card(0).querySelector('.bnote-text');
+    copy = card(0).querySelector('.bnote-copy');
+    ev69(W, txt, 'focus');
+    ev69(W, copy, 'pointerdown');
+    txt.textContent = 'Edited once more.';
+    txt.dispatchEvent(new W.Event('blur'));
+    ev69(W, D.body, 'pointerup');
+    await sleep(900);
+    check('s69d: a press with no click: the list is re-rendered shortly after the release', !copy.isConnected && card(0).querySelector('.bnote-text').textContent === 'Edited once more.', String(copy.isConnected));
+    check('s69d: ...and the edit\'s own status is said then', status69() === 'Saved your edit to the note.', status69());
+
+    // 69e: a cancelled press (a touch that became a scroll) releases at once.
+    txt = card(0).querySelector('.bnote-text');
+    copy = card(0).querySelector('.bnote-copy');
+    ev69(W, txt, 'focus');
+    ev69(W, copy, 'pointerdown');
+    txt.textContent = 'Edited a third time.';
+    txt.dispatchEvent(new W.Event('blur'));
+    ev69(W, copy, 'pointercancel');
+    await sleep(20);
+    check('s69e: a cancelled press releases the list at once', !copy.isConnected && card(0).querySelector('.bnote-time').textContent.includes('edited'), String(copy.isConnected));
+
+    // 69f: a press that never ends (the release went to another window) is not held forever.
+    txt = card(0).querySelector('.bnote-text');
+    copy = card(0).querySelector('.bnote-copy');
+    ev69(W, txt, 'focus');
+    ev69(W, copy, 'pointerdown');
+    txt.textContent = 'Edited a fourth time.';
+    txt.dispatchEvent(new W.Event('blur'));
+    await sleep(2300);
+    check('s69f: a press that never ends holds the list for at most ~2 s', !copy.isConnected, String(copy.isConnected));
+
+    // 69i: a WARNING from the blur is never dropped: an emptied note is refused,
+    // and a click that said something itself does not hide that.
+    txt = card(0).querySelector('.bnote-text');
+    add = card(1).querySelector('.bnote-add');
+    ev69(W, txt, 'focus');
+    ev69(W, add, 'pointerdown');
+    txt.textContent = '   ';
+    txt.dispatchEvent(new W.Event('blur'));
+    ev69(W, add, 'pointerup');
+    add.click();
+    await sleep(20);
+    check('s69i: an emptied note under a press: the click still arms its note', card(1).classList.contains('target'), card(1).className);
+    check('s69i: ...and the refusal (a warning) is shown after it, the text kept', /can't be empty/.test(status69()) && stored69(W)[0].text === 'Edited a fourth time.' && card(0).querySelector('.bnote-text').textContent === 'Edited a fourth time.', status69() + ' | ' + stored69(W)[0].text);
+    card(1).querySelector('.bnote-add').click(); // disarm
+    await sleep(20);
+
+    // 69g: a press OUTSIDE the notes never holds them (the record band, the settings).
+    txt = card(0).querySelector('.bnote-text');
+    copy = card(0).querySelector('.bnote-copy');
+    ev69(W, txt, 'focus');
+    ev69(W, D.getElementById('status'), 'pointerdown');
+    txt.textContent = 'Edited a fifth time.';
+    txt.dispatchEvent(new W.Event('blur'));
+    check('s69g: a press elsewhere does not hold the notes (re-rendered on the blur, as before)', !copy.isConnected);
+    ev69(W, D.body, 'pointerup');
+    dom.window.close();
+  }
+
+  // Phone list, touch order: press, release, THEN the blur and the click.
+  {
+    const dom = mk69({ bigButtonMode: 'always', micTipsSeen: true });
+    const W = dom.window, D = W.document;
+    await sleep(250);
+    const card = (i) => D.querySelectorAll('#bigNotes .bnote')[i];
+    check('s69h: the phone layout shows the notes', D.body.classList.contains('bigbtn') && D.querySelectorAll('#bigNotes .bnote').length === 2);
+    const txt = card(0).querySelector('.bnote-text');
+    const copy = card(0).querySelector('.bnote-copy');
+    W._clip = 'BEFORE';
+    ev69(W, txt, 'focus');
+    ev69(W, copy, 'pointerdown');
+    ev69(W, copy, 'pointerup');
+    txt.textContent = 'Phone edit.';
+    txt.dispatchEvent(new W.Event('blur'));
+    await sleep(10);
+    check('s69h: a tapped Copy (touch order) is still on screen when its click comes', copy.isConnected);
+    copy.click();
+    await sleep(20);
+    check('s69h: ...and copies the edited note', W._clip === 'Phone edit.', JSON.stringify(W._clip));
+    check('s69h: ...and the list catches up after the tap', card(0) !== copy.closest('.bnote') && card(0).querySelector('.bnote-time').textContent.includes('edited'));
+    // The selection checkbox: its change fires AFTER the click, so the list must
+    // not be rebuilt under it before then either.
+    const txt2 = card(0).querySelector('.bnote-text');
+    const sel = card(1).querySelector('.bnote-sel');
+    ev69(W, txt2, 'focus');
+    ev69(W, sel, 'pointerdown');
+    ev69(W, sel, 'pointerup');
+    txt2.textContent = 'Phone edit, again.';
+    txt2.dispatchEvent(new W.Event('blur'));
+    await sleep(10);
+    check('s69h: a tapped note checkbox is still on screen when its click comes', sel.isConnected);
+    sel.click();
+    await sleep(20);
+    check('s69h: ...and selecting it takes', card(1).classList.contains('selected') && card(1).querySelector('.bnote-sel').checked, card(1).className);
+    dom.window.close();
+  }
 }
 
 console.log(failures === 0 ? 'ALL SCENARIOS PASSED' : failures + ' FAILURES');

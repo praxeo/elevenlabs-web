@@ -43,6 +43,9 @@ SHOW_STATE_BAR   := true
 STATE_BAR_W      := 250        ; at 100 % scaling; scaled automatically for higher DPI
 STATE_BAR_H      := 38
 STATE_BAR_MARGIN := 18         ; distance from the bottom-right corner of the work area
+FAIL_SEEN_MS     := 4000       ; a red FAILED leaves the bar once you have used the mouse or keyboard
+                               ; this long with it on screen. While you are away it waits for you.
+                               ; 0 = it stays until the next press (how it was until 2026-12-24).
 
 ; --- Mouse side buttons ---
 ; Forward (XButton2) held = dictate. Back (XButton1): once = Enter, twice =
@@ -71,6 +74,7 @@ TITLE_LIVE  := false           ; the dictation window's title has been SEEN foll
 ; ===== On-screen state bar =====
 StateGui := ""
 StateTxt := ""
+FAIL_SEEN := 0                 ; ms of mouse/keyboard use since the failure on the bar appeared
 BAR_W    := 0
 BAR_H    := 0
 
@@ -100,6 +104,7 @@ ShowState(msg, bg) {
     if (!SHOW_STATE_BAR || !IsObject(StateGui))
         return
     SetTimer(HideState, 0)             ; a new state cancels an earlier flash's pending hide
+    SetTimer(HideWhenSeen, 0)          ; ...and an earlier failure's
     try {
         StateGui.BackColor := bg
         StateTxt.Value := msg
@@ -123,9 +128,33 @@ FlashState(msg, bg, ms) {
     SetTimer(HideState, -ms)
 }
 
-; A failed take's state stays up until the next press.
-FailState(msg) {
+; A failure stays up until you have SEEN it: FAIL_SEEN_MS of mouse or keyboard
+; use while it is on screen, then it goes. It used to flash for 2.5 s (missed
+; by anyone looking away during a long wait) and then to stay until the next
+; press, covering Cerner for as long as you did not dictate again (2026-12-24,
+; "why is this so persistent"). Time away from the computer does not count.
+; stays = true keeps it until the next press: only for a failure that still
+; needs you (the recording may still be running, the text on the clipboard may
+; be wrong, or a dictation you were told would come back did not).
+FailState(msg, stays := false) {
+    global FAIL_SEEN, FAIL_SEEN_MS
     ShowState(msg, "B91C1C")
+    FAIL_SEEN := 0
+    if (!stays && FAIL_SEEN_MS > 0)
+        SetTimer(HideWhenSeen, 250)
+}
+
+HideWhenSeen() {
+    global FAIL_SEEN, FAIL_SEEN_MS
+    Critical                           ; a press must never land between the check and the hide
+    if AnyPttHeld()                    ; still holding and talking: the time starts at the release
+        return
+    if (A_TimeIdlePhysical < 1000)     ; you are at the computer (this script's own keys don't count)
+        FAIL_SEEN += 250
+    if (FAIL_SEEN < FAIL_SEEN_MS)
+        return
+    SetTimer(HideWhenSeen, 0)
+    HideState()
 }
 
 InitStateBar()
@@ -176,7 +205,7 @@ WatchForRecovered() {
     t := DictTitle()
     if (InStr(t, "not recovered", true)) {
         if (!lost) {
-            FailState("⚠ NOT RECOVERED — RETRY IN APP")
+            FailState("⚠ NOT RECOVERED — RETRY IN APP", true)
             Fail("A saved dictation could NOT be transcribed by itself. Open the dictation window: retry it there, or redictate it.")
         }
         lost := true
@@ -383,8 +412,8 @@ PushToTalk(isHeld, waitRelease) {
         ; auto-repeat brings it here once that take is done). A take started
         ; now would begin in the middle of what is being said and lose its
         ; start without a word, so it waits for the release. The bar is left
-        ; alone: it shows the previous take's outcome (a failure stays up), and
-        ; this press was already told it records nothing.
+        ; alone: it shows the previous take's outcome, and this press was
+        ; already told it records nothing.
         waitRelease()
         return
     }
@@ -399,7 +428,7 @@ PushToTalk(isHeld, waitRelease) {
     try {
         RunTake(isHeld, waitRelease)
     } catch as err {
-        FailState("⚠ SCRIPT ERROR")
+        FailState("⚠ SCRIPT ERROR", true)
         Fail("Dictation script error: " err.Message " — nothing was pasted.")
     } finally {
         BUSY := false                  ; can never stick, whatever happened above
@@ -517,7 +546,7 @@ RunTake(isHeld, waitRelease) {
 
     ; Stop recording. Refocus FIRST and verify — never fire F14 into Cerner.
     if (!ActivateWindow(DICT_HWND) && !ActivateWindow(DICT_HWND)) {
-        FailState("⚠ COULD NOT STOP")
+        FailState("⚠ COULD NOT STOP", true)
         Fail("Could not refocus the dictation window to stop recording. Stop it there manually. Nothing was pasted.")
         return
     }
@@ -633,7 +662,7 @@ RunTake(isHeld, waitRelease) {
         return
     }
     if redIt {
-        FailState(AUTO_PASTE && pasted ? "⚠ PASTED — VERIFY IT" : "⚠ COPIED — VERIFY IT")
+        FailState(AUTO_PASTE && pasted ? "⚠ PASTED — VERIFY IT" : "⚠ COPIED — VERIFY IT", true)
         Fail("Copied, but the dictation window reports a PROBLEM with this take (the mic dropped, or the text is partial). Verify it before using it.")
         return
     }
